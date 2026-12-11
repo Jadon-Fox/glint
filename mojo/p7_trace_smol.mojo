@@ -84,6 +84,14 @@ struct Lin(Copyable, Movable):
 def make_lin(data: List[UInt8], ents: List[STEntry], base: Int, name: String, n: Int, k: Int) raises -> Lin:
     var l = Lin(name)
     l.ho = entry_off(ents, base, name)
+    for e in ents:
+        if e.name == name and e.dtype == "BF16":
+            if len(e.shape) != 2 or e.shape[0] != n or e.shape[1] != k or e.end - e.begin != 2 * n * k:
+                raise Error("invalid dense BF16 shape: " + name)
+            l.po = -1
+            l.n = n
+            l.k = k
+            return l^
     l.po = entry_off(ents, base, name + ".glint_plug")
     l.scales = load_f32s(data, entry_off(ents, base, name + ".absmax"), n * k // 64)
     l.n = n
@@ -91,6 +99,8 @@ def make_lin(data: List[UInt8], ents: List[STEntry], base: Int, name: String, n:
     return l^
 
 def weight_at(data: List[UInt8], l: Lin, cells: List[Float32], j: Int) -> Float32:
+    if l.po == -1:
+        return bf16_at(data, l.ho + 2 * j)
     var h = nib(data, l.ho, j)
     var p = nib(data, l.po, j)
     return cells[h * 16 + p] * l.scales[j // 64]
@@ -227,7 +237,10 @@ def main() raises:
         hdr.append(data[8 + j])
     var ents = parse_header(Span(hdr))
     var base = 8 + hl
-    var cells = load_f32s(data, entry_off(ents, base, "_glint_cells"), 256)
+    var dense = len(args) == 5 and String(args[4]) == "--checkpoint-bf16"
+    var cells = List[Float32]()
+    if not dense:
+        cells = load_f32s(data, entry_off(ents, base, "_glint_cells"), 256)
     var emb = make_lin(data, ents, base, "model.embed_tokens.weight", V, H)
     var fnorm = load_bf16s(data, entry_off(ents, base, "model.norm.weight"), H)
 
@@ -433,6 +446,8 @@ def main() raises:
             opn += 1
             print("SMOL_TRACE top1 token id", best, "logit", logits[best])
     var man = String('{"format":"glint_trace_v2","model":{"name":"SmolLM2-135M","hidden":') + String(H) + ',"layers":' + String(NL) + ',"heads":' + String(NH) + ',"kv_heads":' + String(NKV) + ',"head_dim":' + String(HD) + ',"inter":' + String(INTER) + ',"vocab":' + String(V) + ',"rope_theta":100000,"pin_note":"theta fixed by the model config"},"pin":{"schema":"glint_pin_v1","file":"model.safetensors"},"float_encoding":"scalar fields are binary32 bit patterns as uint32; tensors.bin is little-endian binary32","arithmetic":"f32, sequential k=0..K-1, product rounded before the add (no FMA), no activation rounding","tokens":' + arr_i(ids) + ',"trace_pos":' + String(tpos) + ',"tensors":' + store.index_json() + ',"ops":[' + oj + "]}"
+    if dense:
+        man = man.replace("glint_trace_v2", "checkpoint_trace_v1").replace("glint_pin_v1", "checkpoint_bf16").replace("GLINT decode", "BF16 checkpoint decode")
     var mf = open(out_dir + "/manifest.json", "w")
     mf.write(man)
     var bf = open(out_dir + "/tensors.bin", "w")

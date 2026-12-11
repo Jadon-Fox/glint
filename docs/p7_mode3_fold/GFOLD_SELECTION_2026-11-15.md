@@ -1,6 +1,14 @@
 # G-fold applied to GLINT plug selection (2026-11-15)
 
 Status: DESIGNED, rules written before any run. Nothing here is measured yet except where a source is cited.
+
+Scope note (2026-11-20). The selection rule in use throughout is the uniform |x| rank inside each linear, which predates this
+document; the price rules derived in sections 2 and 3 did not beat it. What the G-fold mapping contributed here is the landing
+form, the reading of the minimum share as one budget shared across layers, and the interior (partial-level) reading. The costate
+was never computed (g_j was set by hand or from single-layer sensitivities, not from the adjoint), and the convexification
+tightness is a property of the surrogate linear program, not established for the model. Until the section "Landing against the
+BF16 teacher" (2026-11-20), every landing and tracking result below uses the full-plug GLINT arm as its reference, not the
+original BF16 model.
 Card: GLINT-MOJO-S1 (#117). M6 (#92) is not accepted and this document does not claim it.
 
 ## 1. The operator's statements this rests on
@@ -100,7 +108,10 @@ Reading: inside a linear the delta column norms are close to uniform, so the per
 ### Step 2, price mode in the decoder
 `select_topk` takes a key threshold; the percent argument becomes the staging cap. Check: price unset, 35%, 128 positions reproduces the earlier run exactly (PPL 74.34960059115652, 120/128, 566,013,868 B/token). `lakes/p7_glint/gfold_price_20261115/identity/`.
 
-### H-G1 result: NULL (falsified as tested), 2026-11-15
+### H-G1 result: UNTESTED as registered; exploratory comparison shows no gain, 2026-11-15
+Correction 2026-11-20: the registered test was KL against the full-plug arm with a 10% relative threshold. The logs had no KL,
+so the comparison below changed metric, reference and threshold at once. It is an exploratory comparison, not a test of H-G1,
+and the original label "NULL (falsified as tested)" was wrong.
 2047 teacher-forced positions, mode `fast+attn+dsel+kmaj+vgat+skel+ksplit+fix+kgemv+ahead`, one run each, cap 60% for price arms. Deviation from the pre-registration: the logs give top-1 and PPL against the oracle, not KL against the full-plug arm, so the comparison is on those. `lakes/p7_glint/gfold_price_20261115/gate2047/`.
 
 | Arm | MB/token | top-1 | PPL | tok/s |
@@ -1055,6 +1066,10 @@ trajectories that reach the floor only on paper. Mapped here: the floor is "the 
 position"; delta is the arm's own margin there. A tie win (margin 0) holds only for one summation order, which is what mode `1`'s
 flip showed. Gate: `scripts/glint_attr_score.py headroom 25 REF ARM...` (delta = 0.25 logits, two bf16 logit steps; the measured
 order perturbation moved one margin by 0.125). Delta is the operator's to set; 0.25 is a proposal.
+Note 2026-11-20: 0.25 equals the minimum headroom of the 12/28 arm measured just above, and it was proposed after those runs;
+the order-perturbation evidence is one position (0.125), not a distribution. `mercs-gfold-buying-vectors` cites this document,
+so it is a sibling use of the landing form, not an independent source for it. The reference here is the full-plug arm; see
+"Landing against the BF16 teacher" for the same gate against the original model.
 
 | arm | link MB/token | set A | set B |
 |---|---|---|---|
@@ -1214,3 +1229,65 @@ above; pick the fewest MB/token that tracks on A, B and C. Agreement per set (pr
   rather than a measure of plug fidelity. The landing gate, which forgives ties and requires headroom at decided positions,
   is monotone on the same data (12/28 passes, 23% and 25% fail).
 - That is evidence for the operator's ruling on which standard M6 uses. It does not change either rule.
+
+## Landing against the BF16 teacher (2026-11-20)
+
+Every landing result above used the full-plug arm as the reference. This section re-anchors the same gate on the original
+model. `scripts/glint_teacher_margins.py` runs the HF BF16 model (sdpa) on the decoder's exact rollout prompts: prompt k is
+eval tokens `[k*128+off, +64)` followed by the 31 forced tokens of that set's force file, and positions 63..94 are scored.
+It writes `MOJO_MARGIN` / `MOJO_ROLL` lines, so `glint_attr_score.py headroom DELTA teacher_log arm_log` scores any stored arm
+against the teacher unchanged. Outputs: `lakes/p7_glint/teacher_20261120/{A,B,C}_teacher.log`, `scores.json`, `delta_curve.txt`.
+
+Prompt reconstruction check: teacher argmax equals the full-plug arm at 375 / 384 (A), 370 / 384 (B), 376 / 384 (C), and the
+full plug has 0 decided flips against the teacher. The two references still disagree on which positions are decided. On B,
+six positions are teacher-decided where the full plug ties ((2,15), (2,26), (4,23), (6,0), (7,2), (9,21)), and three go the
+other way ((9,1), (9,3), (10,13)).
+
+Stored forced arms against the teacher (PASS = 0 decided flips and min headroom >= Delta, on every set the arm ran):
+
+| Delta | arms passing | cheapest |
+|---|---|---|
+| 0 (floor) | 13 | 290 MB/token (two-tier 10/26) |
+| 0.125 | 3 | 322 MB/token (10/30 or 12/28) |
+| 0.25 | 1 | 322 MB/token (12/28 emulated, exact unfused summation order) |
+| 0.375 and up | 0 | none below the full plug |
+
+The production preset (`e2e/roll_B_tm12`) holds the teacher token at B(4,23) with 0 headroom, where the teacher margin is 0.75
+and the full plug's is 0.50, so it fails Delta = 0.25 on B against the teacher; it passes A and C at 0.25 and the floor
+everywhere. On set C (three arms ran): full plug min headroom 0.50, 12/28 0.25, u25 0.25, u23 0.125.
+
+Reading: the floor result holds against the teacher; the margin result is one summation order away from failing, as it was
+against the full plug. Delta remains the operator's to set.
+
+### Token-level burn from coast, partial results (pre-registered 2026-11-20; scored 2026-12-07)
+
+Pre-registration: `lakes/p7_glint/burn_tok_20261120/PREREG.md` (switch `GLINT_BURN_M100`, branch `feat/glint-token-burn`).
+Each position runs as coast (fold alone); if its own margin x100 is below m it re-runs at two-tier 12/28 and rewrites its
+key/value row. Identity checks I1 (no switch) and I2 (every position burns) both reproduce `prims_20261119/setC/C_t12_28.log`
+exactly. The runs were paused on 2026-11-20 by the operator: B at m >= 75 and all of set C did not run, so H-T1 is
+**UNDECIDED**, not passed or failed. Scores: `burn_tok_20261120/teacher_scores_partial_20261207.txt`.
+Bytes per decode position = (decode positions burned / 384) x 322.4 MB.
+
+| set | m | decode positions burned | MB / decode position | decided flips | min headroom | Delta 0 | 0.125 | 0.25 |
+|---|---|---|---|---|---|---|---|---|
+| A | coast | 0 | 0 | 12 | 0 | FAIL | FAIL | FAIL |
+| A | 25 | 21 | 17.6 | 10 | 0 | FAIL | FAIL | FAIL |
+| A | 50 | 47 | 39.5 | 7 | 0 | FAIL | FAIL | FAIL |
+| A | 75 | 60 | 50.4 | 7 | 0 | FAIL | FAIL | FAIL |
+| A | 100 | 74 | 62.1 | 6 | 0 | FAIL | FAIL | FAIL |
+| A | 150 | 99 | 83.1 | **0** | 0.12 | **PASS** | **PASS** | FAIL (1 position) |
+| B | coast | 0 | 0 | 15 | 0 | FAIL | FAIL | FAIL |
+| B | 25 | 20 | 16.8 | 16 | 0 | FAIL | FAIL | FAIL |
+| B | 50 | 41 | 34.4 | 10 | 0 | FAIL | FAIL | FAIL |
+
+- On A, burning 26% of decode positions lands against the teacher at Delta <= 0.125 for 83 MB per decode position, 5.2% of
+  the 1.61 GB plug, against the preset's 322 MB at every position. That is a factor of 3.9 fewer link bytes and sits on the
+  edge of the latency-neutral band (81 MB, 5%). It is one set; B and C must run before this says anything about H-T1.
+- Flips fall as m rises but not one-for-one with the burn count: between m = 50 and m = 100 on A, 27 more decode positions
+  burn and only one flip is removed. Some flips sit at fold margins between 1.00 and 1.50 logits, which is what H-T2 asks.
+- B at m = 25 has one more flip than coast. Burning rewrites key/value rows, so later positions see different context
+  states even under forced tokens; burn is not monotone per position.
+- Prompt positions also burn by the same rule (538 of 1140 positions on A at m = 150, prompt included); those bytes are
+  prefill and are not in the decode figure.
+
+Next (needs the GPU; the operator's go): B at m = 75, 100, 150 and set C at all m, then H-T2 per set.

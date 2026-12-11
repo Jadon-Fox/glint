@@ -758,6 +758,18 @@ def main() raises:
     for l in range(LAYERS):
         for c in range(4):
             nc2.append((tier2 * kin[c] + 99) // 100 if tier2 > 0 else 0)
+    var burn_s = getenv("GLINT_BURN_M100", "")
+    var burn_m = parse_uint(burn_s, "GLINT_BURN_M100") if burn_s != "" else -1
+    var nc_cfg = nc.copy()
+    var nc2_cfg = nc2.copy()
+    var nc_zero = List[Int]()
+    for _ in range(LAYERS * 4):
+        nc_zero.append(0)
+    var n_burn = 0
+    var n_burn_dec = 0
+    if burn_m >= 0:
+        mrg_on = True
+        print("MOJO_GLINT_BURN m100", burn_m)
     var idx_t2 = ctx.enqueue_create_buffer[DType.int32](8192)
     var cnt_t2 = ctx.enqueue_create_buffer[DType.int32](2)
     if tier2 > 0:
@@ -838,183 +850,204 @@ def main() raises:
                         gs.enqueue_function(k_gatx, plugk_w[i], idx_b, cnt_b, stg32[c], ovl_flags, Int32(nout[c] // 8), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
             gs.synchronize()
             continue
-        ctx.enqueue_function(k_embed, emb, tokd, x, grid_dim=ceildiv(H, 256), block_dim=256)
-        ctx.stream().record_event(emb_done)
-        ks.enqueue_wait_for(emb_done)
-        for lr in range(LAYERS):
-            for c in range(4):
-                var i = lr * 4 + c
-                var n = nout[c]
-                var kd = kin[c]
-                if c == 0:
-                    ks.enqueue_function(k_normf, x, innorm_v[lr], hbf, grid_dim=1, block_dim=256)
-                elif c == 1:
-                    ks.enqueue_function(k_rope, qkv, cv, sv, rp, grid_dim=ceildiv(QKV, 256), block_dim=256)
-                    ks.enqueue_function(k_kv, rp, kv_k[lr], kv_v[lr], Int32(q), grid_dim=ceildiv(NKV * HD, 256), block_dim=256)
-                    ks.enqueue_function(k_attp, rp, kv_k[lr], kv_v[lr], att_pm, att_pd, att_pa, Int32(q), grid_dim=(NCH, NQ), block_dim=128)
-                    ks.enqueue_function(k_attc, att_pm, att_pd, att_pa, attn, attnb, grid_dim=NQ, block_dim=HD)
-                elif c == 2:
-                    ks.enqueue_function(k_res, proj, x, grid_dim=ceildiv(H, 256), block_dim=256)
-                    ks.enqueue_function(k_normf, x, postnorm_v[lr], hbf, grid_dim=1, block_dim=256)
-                else:
-                    ks.enqueue_function(k_swi, gu, act, actb, grid_dim=ceildiv(INTER, 256), block_dim=256)
-                if nc[i] > 0:
-                    ks.record_event(ev_in2[i])
-                    gs.enqueue_wait_for(ev_in2[i])
-                    if fused_sel:
-                        if sel_fast:
-                            gs.enqueue_function(k_self2, xin16_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], blog, Int32(LAYERS * 4 + i), Int32(i), Int32(kd), Int32(nc2[i]), Int32(nc[i]), grid_dim=1, block_dim=1024)
-                        else:
-                            gs.enqueue_function(k_sel2, xin16_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], blog, Int32(LAYERS * 4 + i), Int32(i), Int32(kd), Int32(nc2[i]), Int32(nc[i]), grid_dim=1, block_dim=1024)
-                        if fused_gat:
-                            if fused_merge:
-                                if bird:
-                                    gs.enqueue_function(k_gatmf, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, stg32[c], ovl_flags, tflags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), grid_dim=gbk[c], block_dim=128)
-                                else:
-                                    gs.enqueue_function(k_gatm, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, stg32[c], Int32(n // 16), grid_dim=gbk[c], block_dim=128)
-                            else:
-                                gs.enqueue_function(k_gat2, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, hst32[c], lst32[c], Int32(n // 16), grid_dim=gbk[c], block_dim=128)
-                        else:
-                            gs.enqueue_function(k_gatx, phi_w[i], idx_t2, cnt_t2, hst32[c], ovl_flags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
-                    elif tier2 > 0:
-                        gs.enqueue_function(k_sel, xin16_c[c], idx_t2, cnt_t2, blog, Int32(LAYERS * 4 + i), Int32(kd), Int32(nc2[i]), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
-                        if tier_real:
-                            gs.enqueue_function(k_gatx, phi_w[i], idx_t2, cnt_t2, hst32[c], ovl_flags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
-                        else:
-                            gs.enqueue_function(k_gatx, plugk_w[i], idx_t2, cnt_t2, stg32[c], ovl_flags, Int32(n // 8), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
-                    if not fused_sel:
-                        if sel_fast:
-                            gs.enqueue_function(k_self1, xin16_c[c], idxL[i], cntL[i], idxL[i], cntL[i], blog, Int32(i), Int32(0), Int32(kd), Int32(nc[i]), Int32(0), grid_dim=1, block_dim=1024)
-                        else:
-                            gs.enqueue_function(k_sel, xin16_c[c], idxL[i], cntL[i], blog, Int32(i), Int32(kd), Int32(nc[i]), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
-                    if tier2 > 0:
-                        if tier_real and not fused_gat:
-                            gs.enqueue_function(k_gatx, plo_w[i], idxL[i], cntL[i], lst32[c], ovl_flags, Int32(n // 16), Int32((LAYERS * 4 + 4 + c) * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
-                    elif abl_t != 1 and abl_t != 5:
-                        if reuse > 0:
-                            gs.enqueue_function(k_gatx, plugk_w[i], idxL[i], cntL[i], ostg32[i], ovl_flags, Int32(n // 8), Int32((i + 4) * INTER), Int32(2000 + pos * 2), Int32(2 * reuse), grid_dim=gbk[c], block_dim=128)
-                        else:
-                            gs.enqueue_function(k_gatx, plugk_w[i], idxL[i], cntL[i], stg32[c], ovl_flags, Int32(n // 8), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
-                    gs.record_event(ev_cd[i])
-                if gemv_u == 2:
-                    ks.enqueue_function(k_gkmu2, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
-                elif gemv_u == 4:
-                    ks.enqueue_function(k_gkmu4, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
-                elif gemv_u == 8:
-                    ks.enqueue_function(k_gkmu8, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
-                else:
-                    ks.enqueue_function(k_gkm, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
-                ks.enqueue_function(k_gkc, part_g, yout_c[c], Int32(n), Int32(splits_c[c]), grid_dim=ceildiv(n, 128), block_dim=128)
-                if bird and (tier2 == 0 or fused_merge) and reuse == 0 and c >= 1 and (c < 3 or lr + 1 < LAYERS):
-                    var lt = lr + 1 if c == 3 else lr
-                    var ct2 = 0 if c == 3 else c + 1
-                    var jt = lt * 4 + ct2
-                    if nc[jt] > 0:
-                        # Each target class has its own predicted-key buffer; do not overwrite it before the link stream's
-                        # selection for the same class one layer earlier has read it.
-                        if jt >= 4:
-                            ks.enqueue_wait_for(ev_ps[jt - 4])
-                        if c == 1:
-                            ks.enqueue_function(k_add, x, proj, xp, Int32(H), grid_dim=ceildiv(H, 256), block_dim=256)
-                            ks.enqueue_function(k_normf, xp, postnorm_v[lr], hbfp, grid_dim=1, block_dim=256)
-                        elif c == 2:
-                            ks.enqueue_function(k_swi, gu, actp, actbp, grid_dim=ceildiv(INTER, 256), block_dim=256)
-                        else:
-                            ks.enqueue_function(k_add, x, down, xp, Int32(H), grid_dim=ceildiv(H, 256), block_dim=256)
-                            ks.enqueue_function(k_normf, xp, innorm_v[lr + 1], hbfq, grid_dim=1, block_dim=256)
-                        ks.record_event(ev_bd[jt])
-                        gs.enqueue_wait_for(ev_bd[jt])
-                        var pk16 = actbp16 if ct2 == 3 else (hbfq16 if ct2 == 0 else hbfp16)
-                        if fused_merge:
-                            if sel_fast:
-                                gs.enqueue_function(k_self2, pk16, idxP, cntP, idxPt, cntPt, dummy_log, Int32(0), Int32(1), Int32(kin[ct2]), Int32(nc2[jt]), Int32(nc[jt]), grid_dim=1, block_dim=1024)
-                            else:
-                                gs.enqueue_function(k_sel2, pk16, idxP, cntP, idxPt, cntPt, dummy_log, Int32(0), Int32(1), Int32(kin[ct2]), Int32(nc2[jt]), Int32(nc[jt]), grid_dim=1, block_dim=1024)
-                            gs.record_event(ev_ps[jt])
-                            gs.enqueue_function(k_gatmf, phi_w[jt], plo_w[jt], pk16, idxP, cntP, stg32[ct2], ovl_flags, tflags, Int32(nout[ct2] // 16), Int32(ct2 * INTER), Int32((stamp_base + lt) * 2 + 1000), grid_dim=gbk[ct2], block_dim=128)
-                        elif sel_fast:
-                            gs.enqueue_function(k_self1, pk16, idxP, cntP, idxP, cntP, dummy_log, Int32(0), Int32(0), Int32(kin[ct2]), Int32(min(kin[ct2], nc[jt] * bird_x // 100)), Int32(0), grid_dim=1, block_dim=1024)
-                        else:
-                            gs.enqueue_function(k_sel, pk16, idxP, cntP, dummy_log, Int32(0), Int32(kin[ct2]), Int32(min(kin[ct2], nc[jt] * bird_x // 100)), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
-                        if not fused_merge:
-                            gs.record_event(ev_ps[jt])
-                            gs.enqueue_function(k_gatx, plugk_w[jt], idxP, cntP, stg32[ct2], ovl_flags, Int32(nout[ct2] // 8), Int32(ct2 * INTER), Int32((stamp_base + lt) * 2 + 1000), Int32(0), grid_dim=gbk[ct2], block_dim=128)
-                if nc[i] > 0:
-                    ks.enqueue_wait_for(ev_cd[i])
-                    if abl_t != 4 and abl_t != 5:
-                        if fused_x:
-                            ks.enqueue_function(k_corrx, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], hst8[c], lst8[c], part_buf, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb2, part_buf, part_buf2, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_merge:
-                            if corr_rc[c] == 2:
-                                ks.enqueue_function(k_corrm2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
-                            elif corr_rc[c] == 4:
-                                ks.enqueue_function(k_corrm4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
-                            else:
-                                ks.enqueue_function(k_corrm8, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_corr and corr_rc[c] == 2:
-                            ks.enqueue_function(k_corrtr2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_corr and corr_rc[c] == 4:
-                            ks.enqueue_function(k_corrtr4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_corr and corr_rc[c] == 8:
-                            ks.enqueue_function(k_corrtr8, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_corr and tier_cv >= 0:
-                            if tier_cv == 0:
-                                ks.enqueue_function(k_corrv0, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            elif tier_cv == 1:
-                                ks.enqueue_function(k_corrv1, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            elif tier_cv == 2:
-                                ks.enqueue_function(k_corrv2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            elif tier_cv == 3:
-                                ks.enqueue_function(k_corrv3, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            elif tier_cv == 4:
-                                ks.enqueue_function(k_corrv4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            elif tier_cv == 5:
-                                ks.enqueue_function(k_corrv5, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_corrt, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif fused_corr:
-                            ks.enqueue_function(k_corrt, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif tier_real:
-                            ks.enqueue_function(k_corrpl, hk_v[i], sk_v[i], dltb2, xin_c[c], idx_t2, hst8[c], hst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), Int32(0), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                            ks.enqueue_function(k_corrpl, hk_v[i], sk_v[i], dltbd, xin_c[c], idxL[i], hst8[c], lst8[c], cntL[i], part_buf, Int32(n), Int32(kd), Int32(1), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif tier2 > 0:
-                            ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltb2, xin_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                            ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltbd, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif corr_rc[c] == 2 and reuse == 0:
-                            ks.enqueue_function(k_corrr2, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif corr_rc[c] == 4 and reuse == 0:
-                            ks.enqueue_function(k_corrr4, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        elif corr_rc[c] == 8 and reuse == 0:
-                            ks.enqueue_function(k_corrr8, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-                        else:
-                            ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], ostg8[i] if reuse > 0 else stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
-                            ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
-            ks.enqueue_function(k_res, down, x, grid_dim=ceildiv(H, 256), block_dim=256)
-        ks.enqueue_function(k_normf, x, fnorm, hbf, grid_dim=1, block_dim=256)
-        ks.enqueue_function(k_lgf, hbf, emb, lg, grid_dim=ceildiv(V, 4), block_dim=128)
         var tv = DeviceBuffer[DType.int32](ctx, tgt.unsafe_ptr().unsafe_offset(pos), 1, owning=False)
         var lv = DeviceBuffer[DType.float32](ctx, loss.unsafe_ptr().unsafe_offset(pos), 1, owning=False)
         var t1v = DeviceBuffer[DType.int32](ctx, top1.unsafe_ptr().unsafe_offset(pos), 1, owning=False)
-        ks.enqueue_function(k_cef, lg, tv, lv, t1v, Int32(1), grid_dim=1, block_dim=256)
         var mv = DeviceBuffer[DType.float32](ctx, marg.unsafe_ptr().unsafe_offset(pos), 1, owning=False)
-        if mrg_on:
-            ks.enqueue_function(k_mrg, lg, t1v, mv, grid_dim=1, block_dim=256)
-        enq_ns += Int(perf_counter_ns() - t_tok0)
-        ks.synchronize()
-        ctx.synchronize()
+        # GLINT_BURN_M100=m: token-level burn. Each position first runs as coast (no plug rows), then, if its bf16 top1-top2
+        # margin x100 is below m, runs again at the configured plug share (same position; the key/value row is rewritten).
+        var burn_now = False
+        for bp in range(2 if burn_m >= 0 else 1):
+            if burn_m >= 0:
+                if bp == 0:
+                    nc = nc_zero.copy()
+                    nc2 = nc_zero.copy()
+                else:
+                    if not burn_now:
+                        break
+                    nc = nc_cfg.copy()
+                    nc2 = nc2_cfg.copy()
+            ctx.enqueue_function(k_embed, emb, tokd, x, grid_dim=ceildiv(H, 256), block_dim=256)
+            ctx.stream().record_event(emb_done)
+            ks.enqueue_wait_for(emb_done)
+            for lr in range(LAYERS):
+                for c in range(4):
+                    var i = lr * 4 + c
+                    var n = nout[c]
+                    var kd = kin[c]
+                    if c == 0:
+                        ks.enqueue_function(k_normf, x, innorm_v[lr], hbf, grid_dim=1, block_dim=256)
+                    elif c == 1:
+                        ks.enqueue_function(k_rope, qkv, cv, sv, rp, grid_dim=ceildiv(QKV, 256), block_dim=256)
+                        ks.enqueue_function(k_kv, rp, kv_k[lr], kv_v[lr], Int32(q), grid_dim=ceildiv(NKV * HD, 256), block_dim=256)
+                        ks.enqueue_function(k_attp, rp, kv_k[lr], kv_v[lr], att_pm, att_pd, att_pa, Int32(q), grid_dim=(NCH, NQ), block_dim=128)
+                        ks.enqueue_function(k_attc, att_pm, att_pd, att_pa, attn, attnb, grid_dim=NQ, block_dim=HD)
+                    elif c == 2:
+                        ks.enqueue_function(k_res, proj, x, grid_dim=ceildiv(H, 256), block_dim=256)
+                        ks.enqueue_function(k_normf, x, postnorm_v[lr], hbf, grid_dim=1, block_dim=256)
+                    else:
+                        ks.enqueue_function(k_swi, gu, act, actb, grid_dim=ceildiv(INTER, 256), block_dim=256)
+                    if nc[i] > 0:
+                        ks.record_event(ev_in2[i])
+                        gs.enqueue_wait_for(ev_in2[i])
+                        if fused_sel:
+                            if sel_fast:
+                                gs.enqueue_function(k_self2, xin16_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], blog, Int32(LAYERS * 4 + i), Int32(i), Int32(kd), Int32(nc2[i]), Int32(nc[i]), grid_dim=1, block_dim=1024)
+                            else:
+                                gs.enqueue_function(k_sel2, xin16_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], blog, Int32(LAYERS * 4 + i), Int32(i), Int32(kd), Int32(nc2[i]), Int32(nc[i]), grid_dim=1, block_dim=1024)
+                            if fused_gat:
+                                if fused_merge:
+                                    if bird:
+                                        gs.enqueue_function(k_gatmf, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, stg32[c], ovl_flags, tflags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), grid_dim=gbk[c], block_dim=128)
+                                    else:
+                                        gs.enqueue_function(k_gatm, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, stg32[c], Int32(n // 16), grid_dim=gbk[c], block_dim=128)
+                                else:
+                                    gs.enqueue_function(k_gat2, phi_w[i], plo_w[i], xin16_c[c], idx_t2, cnt_t2, hst32[c], lst32[c], Int32(n // 16), grid_dim=gbk[c], block_dim=128)
+                            else:
+                                gs.enqueue_function(k_gatx, phi_w[i], idx_t2, cnt_t2, hst32[c], ovl_flags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
+                        elif tier2 > 0:
+                            gs.enqueue_function(k_sel, xin16_c[c], idx_t2, cnt_t2, blog, Int32(LAYERS * 4 + i), Int32(kd), Int32(nc2[i]), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
+                            if tier_real:
+                                gs.enqueue_function(k_gatx, phi_w[i], idx_t2, cnt_t2, hst32[c], ovl_flags, Int32(n // 16), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
+                            else:
+                                gs.enqueue_function(k_gatx, plugk_w[i], idx_t2, cnt_t2, stg32[c], ovl_flags, Int32(n // 8), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
+                        if not fused_sel:
+                            if sel_fast:
+                                gs.enqueue_function(k_self1, xin16_c[c], idxL[i], cntL[i], idxL[i], cntL[i], blog, Int32(i), Int32(0), Int32(kd), Int32(nc[i]), Int32(0), grid_dim=1, block_dim=1024)
+                            else:
+                                gs.enqueue_function(k_sel, xin16_c[c], idxL[i], cntL[i], blog, Int32(i), Int32(kd), Int32(nc[i]), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
+                        if tier2 > 0:
+                            if tier_real and not fused_gat:
+                                gs.enqueue_function(k_gatx, plo_w[i], idxL[i], cntL[i], lst32[c], ovl_flags, Int32(n // 16), Int32((LAYERS * 4 + 4 + c) * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
+                        elif abl_t != 1 and abl_t != 5:
+                            if reuse > 0:
+                                gs.enqueue_function(k_gatx, plugk_w[i], idxL[i], cntL[i], ostg32[i], ovl_flags, Int32(n // 8), Int32((i + 4) * INTER), Int32(2000 + pos * 2), Int32(2 * reuse), grid_dim=gbk[c], block_dim=128)
+                            else:
+                                gs.enqueue_function(k_gatx, plugk_w[i], idxL[i], cntL[i], stg32[c], ovl_flags, Int32(n // 8), Int32(c * INTER), Int32((stamp_base + lr) * 2 + 1000), Int32(0), grid_dim=gbk[c], block_dim=128)
+                        gs.record_event(ev_cd[i])
+                    if gemv_u == 2:
+                        ks.enqueue_function(k_gkmu2, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
+                    elif gemv_u == 4:
+                        ks.enqueue_function(k_gkmu4, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
+                    elif gemv_u == 8:
+                        ks.enqueue_function(k_gkmu8, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
+                    else:
+                        ks.enqueue_function(k_gkm, hk32[i], sk_v[i], t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(splits_c[c]), grid_dim=(ceildiv(n // 8, GTB), splits_c[c]), block_dim=GTB)
+                    ks.enqueue_function(k_gkc, part_g, yout_c[c], Int32(n), Int32(splits_c[c]), grid_dim=ceildiv(n, 128), block_dim=128)
+                    if bird and (tier2 == 0 or fused_merge) and reuse == 0 and c >= 1 and (c < 3 or lr + 1 < LAYERS):
+                        var lt = lr + 1 if c == 3 else lr
+                        var ct2 = 0 if c == 3 else c + 1
+                        var jt = lt * 4 + ct2
+                        if nc[jt] > 0:
+                            # Each target class has its own predicted-key buffer; do not overwrite it before the link stream's
+                            # selection for the same class one layer earlier has read it.
+                            if jt >= 4:
+                                ks.enqueue_wait_for(ev_ps[jt - 4])
+                            if c == 1:
+                                ks.enqueue_function(k_add, x, proj, xp, Int32(H), grid_dim=ceildiv(H, 256), block_dim=256)
+                                ks.enqueue_function(k_normf, xp, postnorm_v[lr], hbfp, grid_dim=1, block_dim=256)
+                            elif c == 2:
+                                ks.enqueue_function(k_swi, gu, actp, actbp, grid_dim=ceildiv(INTER, 256), block_dim=256)
+                            else:
+                                ks.enqueue_function(k_add, x, down, xp, Int32(H), grid_dim=ceildiv(H, 256), block_dim=256)
+                                ks.enqueue_function(k_normf, xp, innorm_v[lr + 1], hbfq, grid_dim=1, block_dim=256)
+                            ks.record_event(ev_bd[jt])
+                            gs.enqueue_wait_for(ev_bd[jt])
+                            var pk16 = actbp16 if ct2 == 3 else (hbfq16 if ct2 == 0 else hbfp16)
+                            if fused_merge:
+                                if sel_fast:
+                                    gs.enqueue_function(k_self2, pk16, idxP, cntP, idxPt, cntPt, dummy_log, Int32(0), Int32(1), Int32(kin[ct2]), Int32(nc2[jt]), Int32(nc[jt]), grid_dim=1, block_dim=1024)
+                                else:
+                                    gs.enqueue_function(k_sel2, pk16, idxP, cntP, idxPt, cntPt, dummy_log, Int32(0), Int32(1), Int32(kin[ct2]), Int32(nc2[jt]), Int32(nc[jt]), grid_dim=1, block_dim=1024)
+                                gs.record_event(ev_ps[jt])
+                                gs.enqueue_function(k_gatmf, phi_w[jt], plo_w[jt], pk16, idxP, cntP, stg32[ct2], ovl_flags, tflags, Int32(nout[ct2] // 16), Int32(ct2 * INTER), Int32((stamp_base + lt) * 2 + 1000), grid_dim=gbk[ct2], block_dim=128)
+                            elif sel_fast:
+                                gs.enqueue_function(k_self1, pk16, idxP, cntP, idxP, cntP, dummy_log, Int32(0), Int32(0), Int32(kin[ct2]), Int32(min(kin[ct2], nc[jt] * bird_x // 100)), Int32(0), grid_dim=1, block_dim=1024)
+                            else:
+                                gs.enqueue_function(k_sel, pk16, idxP, cntP, dummy_log, Int32(0), Int32(kin[ct2]), Int32(min(kin[ct2], nc[jt] * bird_x // 100)), Int32(0), Int32(0), grid_dim=1, block_dim=1024)
+                            if not fused_merge:
+                                gs.record_event(ev_ps[jt])
+                                gs.enqueue_function(k_gatx, plugk_w[jt], idxP, cntP, stg32[ct2], ovl_flags, Int32(nout[ct2] // 8), Int32(ct2 * INTER), Int32((stamp_base + lt) * 2 + 1000), Int32(0), grid_dim=gbk[ct2], block_dim=128)
+                    if nc[i] > 0:
+                        ks.enqueue_wait_for(ev_cd[i])
+                        if abl_t != 4 and abl_t != 5:
+                            if fused_x:
+                                ks.enqueue_function(k_corrx, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], idx_t2, cnt_t2, idxL[i], cntL[i], hst8[c], lst8[c], part_buf, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb2, part_buf, part_buf2, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_merge:
+                                if corr_rc[c] == 2:
+                                    ks.enqueue_function(k_corrm2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
+                                elif corr_rc[c] == 4:
+                                    ks.enqueue_function(k_corrm4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
+                                else:
+                                    ks.enqueue_function(k_corrm8, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_corr and corr_rc[c] == 2:
+                                ks.enqueue_function(k_corrtr2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_corr and corr_rc[c] == 4:
+                                ks.enqueue_function(k_corrtr4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_corr and corr_rc[c] == 8:
+                                ks.enqueue_function(k_corrtr8, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_corr and tier_cv >= 0:
+                                if tier_cv == 0:
+                                    ks.enqueue_function(k_corrv0, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                elif tier_cv == 1:
+                                    ks.enqueue_function(k_corrv1, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                elif tier_cv == 2:
+                                    ks.enqueue_function(k_corrv2, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                elif tier_cv == 3:
+                                    ks.enqueue_function(k_corrv3, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                elif tier_cv == 4:
+                                    ks.enqueue_function(k_corrv4, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                elif tier_cv == 5:
+                                    ks.enqueue_function(k_corrv5, hk_v[i], sk_v[i], dltb2, dltbt, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf2, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_corrt, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif fused_corr:
+                                ks.enqueue_function(k_corrt, hk_v[i], sk_v[i], dltb2, dltbd, xin_c[c], xin16_c[c], idx_t2, hst8[c], lst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif tier_real:
+                                ks.enqueue_function(k_corrpl, hk_v[i], sk_v[i], dltb2, xin_c[c], idx_t2, hst8[c], hst8[c], cnt_t2, part_buf, Int32(n), Int32(kd), Int32(0), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                                ks.enqueue_function(k_corrpl, hk_v[i], sk_v[i], dltbd, xin_c[c], idxL[i], hst8[c], lst8[c], cntL[i], part_buf, Int32(n), Int32(kd), Int32(1), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif tier2 > 0:
+                                ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltb2, xin_c[c], idx_t2, stg8[c], cnt_t2, part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                                ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltbd, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif corr_rc[c] == 2 and reuse == 0:
+                                ks.enqueue_function(k_corrr2, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 256, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif corr_rc[c] == 4 and reuse == 0:
+                                ks.enqueue_function(k_corrr4, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 512, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            elif corr_rc[c] == 8 and reuse == 0:
+                                ks.enqueue_function(k_corrr8, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(n // 1024, KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                            else:
+                                ks.enqueue_function(k_corrksc, hk_v[i], sk_v[i], dltb, xin_c[c], idxL[i], ostg8[i] if reuse > 0 else stg8[c], cntL[i], part_buf, Int32(n), Int32(kd), grid_dim=(ceildiv(n, 128), KS), block_dim=128)
+                                ks.enqueue_function(k_comb, part_buf, yout_c[c], Int32(n), grid_dim=ceildiv(n, 128), block_dim=128)
+                ks.enqueue_function(k_res, down, x, grid_dim=ceildiv(H, 256), block_dim=256)
+            ks.enqueue_function(k_normf, x, fnorm, hbf, grid_dim=1, block_dim=256)
+            ks.enqueue_function(k_lgf, hbf, emb, lg, grid_dim=ceildiv(V, 4), block_dim=128)
+            ks.enqueue_function(k_cef, lg, tv, lv, t1v, Int32(1), grid_dim=1, block_dim=256)
+            if mrg_on:
+                ks.enqueue_function(k_mrg, lg, t1v, mv, grid_dim=1, block_dim=256)
+            enq_ns += Int(perf_counter_ns() - t_tok0)
+            ks.synchronize()
+            ctx.synchronize()
+            if burn_m >= 0 and bp == 0:
+                ctx.enqueue_copy(dst_buf=m1h, src_buf=mv)
+                ctx.synchronize()
+                burn_now = Int(m1h[0] * 100.0) < burn_m
+                if burn_now:
+                    n_burn += 1
+                    if not roll or q >= 63:
+                        n_burn_dec += 1
         if oracle:
             gs.synchronize()
             var tb0 = perf_counter_ns()
@@ -1140,6 +1173,8 @@ def main() raises:
                 line += String(" ") + String(gen[pi * 32 + si])
             print(line)
     print("MOJO_GLINT_SELECT_DECODE steps", steps, "duration_s", elapsed, "ms_per_token", elapsed * 1000 / Float64(steps), "tokens_per_s", Float64(steps) / elapsed)
+    if burn_m >= 0:
+        print("MOJO_GLINT_BURN burned", n_burn, "of", steps, "positions; decode positions burned", n_burn_dec)
     print("MOJO_GLINT_SELECT_DECODE ppl", exp(total_ce / Float64(steps)), "oracle_top1", matches, "/", steps)
     print("MOJO_ENQ host_enqueue_ms_per_token", Float64(enq_ns) / 1e6 / Float64(steps))
     if byte_log:
