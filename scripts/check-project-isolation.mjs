@@ -6,9 +6,21 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SELF = path.resolve(fileURLToPath(import.meta.url));
 
-const FORBIDDEN_IMPORT_RE =
-  /(?:from\s+['"]|import\s+|require\s*\(\s*['"]|#include\s+[<"])[^'"\n>]*(?:research[_-]ledger|mam[_-]database|multi[_-]agent[_-]memory|diagnostic[_-]memory[_-]database|tier1_crt|parked[_-]kv|llmve[_-]meaning)/i;
-const SCAN_EXT_RE = /\.(?:py|mojo|cu|cpp|c|hpp|h|mjs|js|mts|ts|json)$/;
+const FORBIDDEN_TOKENS =
+  '(?:research[_-]ledger|mam[_-]database|multi[_-]agent[_-]memory|diagnostic[_-]memory[_-]database|tier1[_-]crt|parked[_-]kv|llmve[_-]meaning)';
+const FORBIDDEN_IMPORT_RE = new RegExp(
+  [
+    `from\\s+['"\`][^'"\`]*${FORBIDDEN_TOKENS}[^'"\`]*['"\`]`,
+    `(?:^|\\n|;)\\s*import\\s+['"\`][^'"\`]*${FORBIDDEN_TOKENS}[^'"\`]*['"\`]`,
+    `import\\s*\\([^)]*${FORBIDDEN_TOKENS}[^)]*\\)`,
+    `require\\s*\\(\\s*['"\`][^'"\`]*${FORBIDDEN_TOKENS}[^'"\`]*['"\`]`,
+    `#include\\s+[<"][^>"]*${FORBIDDEN_TOKENS}[^>"]*[>"]`,
+    `(?:^|\\n)\\s*(?:from\\s+[^\\s#\\n]*${FORBIDDEN_TOKENS}|import\\s+[^\\n#]*${FORBIDDEN_TOKENS})`,
+  ].join('|'),
+  'im',
+);
+const FORBIDDEN_CRT_RE = /\[CRT:[A-Za-z0-9_.:-]+\]/;
+const SCAN_EXT_RE = /\.(?:py|mojo|cu|cpp|c|hpp|h|mjs|cjs|js|mts|ts|json)$/;
 
 const violations = [];
 
@@ -31,6 +43,9 @@ function scan(relDir) {
       const txt = fs.readFileSync(full, 'utf8');
       if (!ent.name.endsWith('.json') && FORBIDDEN_IMPORT_RE.test(txt)) {
         violations.push({ file: relPath, rule: 'FORBIDDEN_UPWARD_MUTABLE_DB_OR_PARKED_KV_IMPORT' });
+      }
+      if (FORBIDDEN_CRT_RE.test(txt)) {
+        violations.push({ file: relPath, rule: 'FORBIDDEN_PARKED_KV_CRT_LITERAL' });
       }
     }
   }
