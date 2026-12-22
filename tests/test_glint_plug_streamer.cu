@@ -75,6 +75,8 @@ static void run_passes(int n_layers, cudaStream_t copy_stream, cudaStream_t comp
     cudaFree(d_err);
     GlintStreamerStats stats;
     api_ok &= glint_plug_streamer_get_stats(s, &stats) == 0;
+    CausalBitLedgerRecord64 m4_rec;
+    api_ok &= glint_plug_streamer_get_m4_ledger(s, &m4_rec) == 0;
     glint_plug_streamer_destroy(s);
 
     char what[128];
@@ -82,6 +84,15 @@ static void run_passes(int n_layers, cudaStream_t copy_stream, cudaStream_t comp
     snprintf(what, sizeof(what), "%d delayed passes read only their own layer's bytes (%d mismatches)", kPasses, h_err);
     check(h_err == 0, what, n_layers);
     check(stats.total_h2d_bytes == (uint64_t)kPasses * n_layers * kLayerBytes, "every layer copied once per pass", n_layers);
+    const uint64_t expected_bits = (uint64_t)kPasses * (uint64_t)n_layers * kLayerBytes * 8ULL;
+    check(m4_rec.mechanism_id_hash32 == GLINT_M4_HASH_RING2_DMA &&
+          m4_rec.payload_useful_bits_moved == expected_bits &&
+          m4_rec.physical_line_or_sector_bits == expected_bits &&
+          m4_rec.committed_bits_generated == expected_bits &&
+          m4_rec.speculative_or_pruned_bits == 0ULL &&
+          m4_rec.active_clocks_delta > 0ULL &&
+          (m4_rec.clock_and_plane_flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) != 0u,
+          "Schema M4 CausalBitLedgerRecord64 ring2-plug-dma-streamer parity", n_layers);
 }
 
 static void release_order(cudaStream_t copy_stream, cudaStream_t compute_stream) {

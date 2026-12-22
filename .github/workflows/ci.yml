@@ -53,8 +53,37 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends nvidia-cuda-toolkit
       - name: Build libglint_encode.so (sm_86)
         run: bash scripts/build_glint_cuda.sh
-      - name: Compile H-TILE object (sm_86)
-        run: nvcc -O3 -std=c++17 -arch=sm_86 -Iinclude -c cuda/glint_htile.cu -o glint_htile.o
+      - name: Compile H-TILE object (sm_86) & assert G2 M4 <= 38 regs, 0 spills
+        run: |
+          nvcc -O3 -std=c++17 -arch=sm_86 -Xptxas -v -Iinclude -c cuda/glint_htile.cu -o glint_htile.o 2> htile_ptxas.log
+          cat htile_ptxas.log
+          python3 -c '
+          import re, pathlib
+          log = pathlib.Path("htile_ptxas.log").read_text()
+          assert "0 bytes spill stores, 0 bytes spill loads" in log, log
+          m = re.search(r"Compiling entry function .*glint_htile_s3_f32.*?(?:Used\s+(\d+)\s+registers)", log, re.S)
+          assert m and int(m.group(1)) <= 38, f"glint_htile_s3_f32 reg ceiling exceeded: {log}"
+          '
+          nvcc -O3 -std=c++17 -arch=sm_75 -Xptxas -v -Iinclude -c cuda/glint_htile.cu -o glint_htile_sm75.o
+      - name: Compile GLNTPR01 + Schema M4 G2 CUDA probe (sm_86 & sm_75) & assert <= 38 regs, 0 spills
+        run: |
+          nvcc -x cu -O3 -std=c++17 -arch=sm_86 -Xptxas -v -Iinclude -c tools/glint_hanid_prior_verify.cpp -o glint_hanid_prior_verify_cu.o 2> prior_ptxas.log
+          cat prior_ptxas.log
+          python3 -c '
+          import re, pathlib
+          log = pathlib.Path("prior_ptxas.log").read_text()
+          assert "0 bytes spill stores, 0 bytes spill loads" in log, log
+          m = re.search(r"Compiling entry function .*k_g2_warp_leader_hanid_prior_probe.*?(?:Used\s+(\d+)\s+registers)", log, re.S)
+          assert m and int(m.group(1)) <= 38, f"k_g2_warp_leader_hanid_prior_probe reg ceiling exceeded: {log}"
+          '
+          nvcc -x cu -O3 -std=c++17 -arch=sm_75 -Iinclude tools/glint_hanid_prior_verify.cpp -o glint_hanid_prior_verify_sm75
+      - name: Compile INT8 MMA GEMM (sm_86 & sm_75 fallback) and Phi-4 14B exporter/teacher
+        run: |
+          nvcc -O3 -std=c++17 -arch=sm_86 -Iinclude -c cuda/int8_mma_gemm.cu -o int8_mma_sm86.o
+          nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude -c cuda/int8_mma_gemm.cu -o int8_mma_sm75.o
+          g++ -O3 -std=c++20 -fopenmp -Iinclude cuda/phi4_14b_export_pins.cpp -o phi4_14b_export_pins
+          ./phi4_14b_export_pins --self-test
+          nvcc -O3 -std=c++17 -arch=sm_75 -Iinclude -c cuda/phi4_14b_bf16_teacher.cu -o phi4_14b_bf16_teacher.o
       - name: Compile real-weight streamer test (sm_86)
         run: nvcc -O2 -std=c++17 -arch=sm_86 -Iinclude tests/test_streamer_real_weights.cu cuda/glint_plug_streamer.cu cuda/glint_htile.cu cuda/glint_encode.cu -o test_streamer_real_weights
       - name: Compile synthetic streamer test (sm_86)

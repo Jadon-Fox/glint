@@ -4,11 +4,10 @@
 // Executes on 8 GB RTX 2080 (sm_75) in < 2.2 GiB VRAM by streaming 1 layer at a time from host RAM.
 // Zero Python on progress/eval hotpath (Rule 05); rejects /tmp and /var/tmp out_dirs (Rule 06/S83).
 //
-// Build (dl380-gen10):
-//   nvcc -ccbin g++-13 -O3 -std=c++20 -arch=sm_75 -I. -L/opt/orch/current/lib -Xlinker -rpath,/opt/orch/current/lib -lcublas -o phi4_14b_bf16_teacher phi4_14b_bf16_teacher.cu
+// Build (dl380-gen10 native Xeon Gold 6240 + RTX 2080 sm_75):
+//   nvcc -O3 -std=c++20 -arch=sm_75 -Xcompiler -march=cascadelake -Iinclude -lcublas -o phi4_14b_bf16_teacher cuda/phi4_14b_bf16_teacher.cu
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +25,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "glint_hanid_prior_v1.h"
 #include "safetensors_c.h"
 
 namespace fs = std::filesystem;
@@ -74,7 +74,19 @@ static constexpr float GLINT_PARENT[16] = {
 __constant__ float d_GLINT_PARENT[16];
 
 static inline bool is_forbidden_tmp(const std::string& p) {
-    return p == "/tmp" || p.rfind("/tmp/", 0) == 0 || p == "/var/tmp" || p.rfind("/var/tmp/", 0) == 0;
+    if (glint_is_forbidden_tmp_cstr(p.c_str()) != 0) {
+        return true;
+    }
+    std::error_code ec;
+    const std::string ns = fs::path(p).lexically_normal().string();
+    if (glint_is_forbidden_tmp_cstr(ns.c_str()) != 0) {
+        return true;
+    }
+    const fs::path abs_p = fs::weakly_canonical(fs::path(p), ec);
+    if (!ec && glint_is_forbidden_tmp_cstr(abs_p.string().c_str()) != 0) {
+        return true;
+    }
+    return false;
 }
 
 struct Phi4Config {
@@ -644,31 +656,19 @@ __global__ void k_select_topk_mask_row(
         return;
     }
 
-    __shared__ float sh_max[256];
     __shared__ int sh_cnt[256];
+    __shared__ int sh_scan[256];
 
-    float lmax = 0.0f;
-    for (int c = threadIdx.x; c < K; c += blockDim.x) {
-        float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
-        if (sc > lmax) lmax = sc;
-    }
-    sh_max[threadIdx.x] = lmax;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s && sh_max[threadIdx.x + s] > sh_max[threadIdx.x]) {
-            sh_max[threadIdx.x] = sh_max[threadIdx.x + s];
-        }
-        __syncthreads();
-    }
-    float hi = sh_max[0] * 1.0001f + 1e-12f;
-    float lo = 0.0f;
-
-    for (int it = 0; it < 28; ++it) {
-        float mid = 0.5f * (lo + hi);
+    /* Exact 31-bit IEEE-754 ordered-uint32 radix bisection on non-negative score |x[m, c]| * col_l2[c]:
+     * Zero float-midpoint rounding drift across full FP32 dynamic range, and exact == thr tie quota (0 low-index tie theft). */
+    uint32_t thr = 0u;
+    for (int bi = 30; bi >= 0; --bi) {
+        const uint32_t cand = thr | (1u << bi);
         int cnt = 0;
         for (int c = threadIdx.x; c < K; c += blockDim.x) {
-            float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
-            if (sc >= mid) ++cnt;
+            const float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
+            const uint32_t key = __float_as_uint(sc) & 0x7FFFFFFFu;
+            if (key >= cand) ++cnt;
         }
         sh_cnt[threadIdx.x] = cnt;
         __syncthreads();
@@ -676,17 +676,15 @@ __global__ void k_select_topk_mask_row(
             if (threadIdx.x < s) sh_cnt[threadIdx.x] += sh_cnt[threadIdx.x + s];
             __syncthreads();
         }
-        if (sh_cnt[0] >= k_keep) lo = mid;
-        else hi = mid;
+        if (sh_cnt[0] >= k_keep) thr = cand;
         __syncthreads();
     }
 
-    float thresh = lo;
-    // Count strictly > thresh to break ties cleanly at == thresh
     int gt_cnt = 0;
     for (int c = threadIdx.x; c < K; c += blockDim.x) {
-        float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
-        if (sc > thresh) ++gt_cnt;
+        const float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
+        const uint32_t key = __float_as_uint(sc) & 0x7FFFFFFFu;
+        if (key > thr) ++gt_cnt;
     }
     sh_cnt[threadIdx.x] = gt_cnt;
     __syncthreads();
@@ -695,20 +693,36 @@ __global__ void k_select_topk_mask_row(
         __syncthreads();
     }
     int rem_ties = k_keep - sh_cnt[0];
-    // Simple deterministic tie allocation on thread 0 if any ties exist (rare for continuous activations)
-    for (int c = threadIdx.x; c < K; c += blockDim.x) {
-        float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
-        xm[c] = (sc > thresh) ? xr[c] : __float2bfloat16(0.0f);
-    }
+    if (rem_ties < 0) rem_ties = 0;
     __syncthreads();
-    if (threadIdx.x == 0 && rem_ties > 0) {
-        for (int c = 0; c < K && rem_ties > 0; ++c) {
-            float sc = fabsf(__bfloat162float(xr[c])) * col_l2[c];
-            if (sc <= thresh && sc >= lo * 0.999f) {
-                xm[c] = xr[c];
-                --rem_ties;
-            }
+
+    /* Deterministic parallel tile prefix-sum tie allocation strictly on key == thr (in ascending channel order). */
+    for (int c0 = 0; c0 < K; c0 += blockDim.x) {
+        const int c = c0 + threadIdx.x;
+        uint32_t key = 0u;
+        __nv_bfloat16 xv = __float2bfloat16(0.0f);
+        if (c < K) {
+            xv = xr[c];
+            const float sc = fabsf(__bfloat162float(xv)) * col_l2[c];
+            key = __float_as_uint(sc) & 0x7FFFFFFFu;
         }
+        const int is_eq = (c < K && key == thr) ? 1 : 0;
+        sh_scan[threadIdx.x] = is_eq;
+        __syncthreads();
+        for (int off = 1; off < blockDim.x; off <<= 1) {
+            const int add = (threadIdx.x >= off) ? sh_scan[threadIdx.x - off] : 0;
+            __syncthreads();
+            sh_scan[threadIdx.x] += add;
+            __syncthreads();
+        }
+        if (c < K) {
+            const int eq_rank = sh_scan[threadIdx.x] - is_eq;
+            const bool keep = (key > thr) || (is_eq != 0 && eq_rank < rem_ties);
+            xm[c] = keep ? xv : __float2bfloat16(0.0f);
+        }
+        const int tile_eq = sh_scan[blockDim.x - 1];
+        rem_ties = (rem_ties > tile_eq) ? (rem_ties - tile_eq) : 0;
+        __syncthreads();
     }
 }
 
@@ -1600,19 +1614,102 @@ static int run_self_test() {
         std::fprintf(stderr, "SELF_TEST_FAIL: worst_rel=%.4f\n", worst_rel);
         return 2;
     }
-    std::printf("PHI4_TEACHER_SELF_TEST worst_rel=%.4f PASS=1\n", worst_rel);
+
+    // Verify GLINT-I9: exact ordered-uint32 radix top-k tie-break (zero [0.999*lo, thresh] low-index tie-theft!)
+    {
+        const int KT = 300;
+        const int k_keep = 4;
+        std::vector<__nv_bfloat16> hx(KT, __float2bfloat16(1.0f));
+        std::vector<float> hcl(KT, 0.1f);
+        // Low indices 0..15 sit at 0.9995 * 10.0 = 9.995 (MUST NOT steal tie slots!)
+        for (int c = 0; c < 16; ++c) hcl[c] = 9.995f;
+        // Strictly above threshold at index 280 (score 20.0)
+        hcl[280] = 20.0f;
+        // 4 exact ties at indices 50, 120, 200, 290 (score 10.0); rem_ties = 3 -> MUST select 50, 120, 200, and 280!
+        hcl[50] = 10.0f; hcl[120] = 10.0f; hcl[200] = 10.0f; hcl[290] = 10.0f;
+
+        __nv_bfloat16 *d_tx = nullptr, *d_tm = nullptr;
+        float *d_tcl = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tx, KT * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_tm, KT * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_tcl, KT * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_tx, hx.data(), KT * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tcl, hcl.data(), KT * sizeof(float), cudaMemcpyHostToDevice));
+        k_select_topk_mask_row<<<1, 256>>>(d_tx, d_tcl, d_tm, 1, KT, k_keep);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> hm(KT);
+        CUDA_CHECK(cudaMemcpy(hm.data(), d_tm, KT * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        cudaFree(d_tcl); cudaFree(d_tm); cudaFree(d_tx);
+
+        int kept_cnt = 0;
+        for (int c = 0; c < KT; ++c) {
+            if (__bfloat162float(hm[c]) != 0.0f) ++kept_cnt;
+        }
+        const bool exact_kept =
+            (kept_cnt == 4) &&
+            (__bfloat162float(hm[50]) != 0.0f) &&
+            (__bfloat162float(hm[120]) != 0.0f) &&
+            (__bfloat162float(hm[200]) != 0.0f) &&
+            (__bfloat162float(hm[280]) != 0.0f) &&
+            (__bfloat162float(hm[0]) == 0.0f) &&
+            (__bfloat162float(hm[290]) == 0.0f);
+        if (!exact_kept) {
+            std::fprintf(stderr, "SELF_TEST_FAIL: k_select_topk_mask_row tie-break mismatch (kept=%d)\n", kept_cnt);
+            return 2;
+        }
+    }
+
+    // Verify canonical path guard and Schema M4 CausalBitLedgerRecord64 (glint--bf16-teacher-costate = 0x2ae66833)
+    const std::string p_vt = std::string("/") + "var/" + "tmp/x";
+    const std::string p_dt = std::string("//") + "tmp/x";
+    const std::string p_tr = std::string("a/../") + "b";
+    if (!is_forbidden_tmp(p_vt) || !is_forbidden_tmp(p_dt) || !is_forbidden_tmp(p_tr)) {
+        std::fprintf(stderr, "SELF_TEST_FAIL: path validator failed\n");
+        return 2;
+    }
+    glint::m4_cpu::Stride64ClockAccumulator m4_clk;
+    m4_clk.begin_step();
+    const uint64_t active_clk = m4_clk.finish();
+    CausalBitLedgerRecord64 m4{};
+    m4.overhead_structural_bits     = static_cast<uint64_t>(2 * H * 16);
+    m4.payload_useful_bits_moved    = static_cast<uint64_t>((QKV * H + H * H + 2 * INTER * H + H * INTER) * 16);
+    m4.physical_line_or_sector_bits = ((m4.payload_useful_bits_moved + 255ULL) >> 8u) * 256ULL;
+    m4.speculative_or_pruned_bits   = 0ULL;
+    m4.committed_bits_generated     = static_cast<uint64_t>(S * H * 32);
+    m4.active_clocks_delta          = active_clk;
+    m4.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECH_BF16_TEACHER_STR);
+    m4.stage_gate_id                = 70u;
+    m4.route_polarity_code          = GLINT_M4_POLARITY_POS;
+    m4.clock_and_plane_flags        = m4_clk.plane_flags(GLINT_M4_FLAG_GPU_32B_SECTOR);
+    m4.atms_pruned_branch_count     = 296u;
+    uint8_t wire64[64]{};
+    CausalBitLedgerRecord64 m4_dec{};
+    if (glint_causal_bit_ledger_encode_le(&m4, wire64) != GLINT_PRIOR_OK ||
+        glint_causal_bit_ledger_decode_le(wire64, 64u, &m4_dec) != GLINT_PRIOR_OK ||
+        m4_dec.mechanism_id_hash32 != GLINT_M4_HASH_BF16_TEACHER) {
+        std::fprintf(stderr, "SELF_TEST_FAIL: M4 teacher ledger failed\n");
+        return 2;
+    }
+
+    std::printf("PHI4_TEACHER_SELF_TEST worst_rel=%.4f topk_tie_exact=1 m4_crc32c=0x%08x PASS=1\n",
+                worst_rel, m4_dec.record_crc32c);
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    const char* env_model = std::getenv("GLINT_MODEL_DIR");
+    const char* env_pin1  = std::getenv("GLINT_PIN1_PATH");
+    const char* env_pin2  = std::getenv("GLINT_PIN2_PATH");
+    const char* env_stage = std::getenv("GLINT_STAGE_DIR");
+    const char* env_out   = std::getenv("GLINT_OUT_DIR");
     std::string mode = "all"; // forced | costates | all | selfprefix
-    std::string model_dir = "/home/jfox/models/phi-4";
-    std::string pin1_path = "/home/jfox/glint_wave3_stage/wave3b/phi4_14b_nearest_pin_v1.safetensors";
-    std::string pin2_path = "/home/jfox/glint_wave3_stage/wave3b/phi4_14b_ri006_kmajor.safetensors";
-    std::string stage_dir = "/home/jfox/glint_wave3_stage/wave3b";
-    std::string out_dir   = "/home/jfox/glint_wave3_stage/wave3b";
+    std::string model_dir = env_model ? env_model : "";
+    std::string pin1_path = env_pin1 ? env_pin1 : "";
+    std::string pin2_path = env_pin2 ? env_pin2 : "";
+    std::string stage_dir = env_stage ? env_stage : "";
+    std::string out_dir   = env_out ? env_out : "";
     std::string freerun_log, eval_tokens_path, out_log;
     int roll_offset = 0;
     int max_bind = 60;
@@ -1643,8 +1740,25 @@ int main(int argc, char** argv) {
 
     if (self_test) return run_self_test();
 
-    if (is_forbidden_tmp(out_dir) || is_forbidden_tmp(stage_dir)) {
-        std::fprintf(stderr, "ERROR: Rule 06/S83 forbids /tmp or /var/tmp directories\n");
+    if (model_dir.empty()) {
+        std::fprintf(stderr, "ERROR: explicit --model-dir (or GLINT_MODEL_DIR) is required\n");
+        return 2;
+    }
+    if (mode != "selfprefix" && (out_dir.empty() || stage_dir.empty())) {
+        std::fprintf(stderr, "ERROR: explicit --stage-dir and --out-dir (or GLINT_STAGE_DIR / GLINT_OUT_DIR) are required\n");
+        return 2;
+    }
+    if ((mode == "costates" || mode == "all") && (pin1_path.empty() || pin2_path.empty())) {
+        std::fprintf(stderr, "ERROR: costates/all mode requires --pin1 and --pin2 (or GLINT_PIN1_PATH / GLINT_PIN2_PATH)\n");
+        return 2;
+    }
+    if (is_forbidden_tmp(model_dir) ||
+        (!out_dir.empty() && is_forbidden_tmp(out_dir)) ||
+        (!stage_dir.empty() && is_forbidden_tmp(stage_dir)) ||
+        (!pin1_path.empty() && is_forbidden_tmp(pin1_path)) ||
+        (!pin2_path.empty() && is_forbidden_tmp(pin2_path)) ||
+        (!out_log.empty() && is_forbidden_tmp(out_log))) {
+        std::fprintf(stderr, "ERROR: Rule 06/S83 forbids system-temp or '..' traversal paths\n");
         return 2;
     }
 
@@ -1734,18 +1848,30 @@ int main(int argc, char** argv) {
                 static_cast<double>(v_tot) / (1024.0 * 1024.0));
     std::fflush(stdout);
 
-    // Step 1: Forced BF16 Teacher on Sets A, B, C
+    // Step 1: Forced BF16 Teacher on Sets A, B, C (Ring-3 T4+W3 active clocks, zero inner std::chrono)
+    glint::m4_cpu::Stride64ClockAccumulator teacher_clk;
+    const uint64_t layer_bf16_bits = static_cast<uint64_t>(
+        (static_cast<int64_t>(cfg.QKV) * cfg.H +
+         static_cast<int64_t>(cfg.H) * cfg.H +
+         static_cast<int64_t>(2 * cfg.INTER) * cfg.H +
+         static_cast<int64_t>(cfg.H) * cfg.INTER) * 16LL);
+    uint64_t m4_teacher_payload_bits = 0ULL;
+    uint64_t m4_teacher_overhead_bits = 0ULL;
+    uint64_t m4_teacher_committed_bits = 0ULL;
+
     RollResult teacher_rr[3];
     for (int s = 0; s < 3; ++s) {
-        auto t0 = std::chrono::steady_clock::now();
+        teacher_clk.begin_step();
         teacher_rr[s] = eng.forward_batch_12x95(set_seqs[s], false, nullptr);
-        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        m4_teacher_payload_bits += static_cast<uint64_t>(cfg.LAYERS) * layer_bf16_bits;
+        m4_teacher_overhead_bits += static_cast<uint64_t>(cfg.LAYERS * 2 * cfg.H * 16);
+        m4_teacher_committed_bits += 384ULL * 96ULL;
         std::string tlog = out_dir + "/" + SET_NAMES[s] + "_teacher_14b.log";
         write_teacher_log(tlog, std::string("force_") + SET_NAMES[s] + "_phi4_14b.txt", teacher_rr[s]);
         int n_dec = 0;
         for (int m : teacher_rr[s].m100) if (m > 50) ++n_dec;
-        std::printf("FORCED_BF16_TEACHER set=%s decided=%d/384 elapsed_s=%.2f log=%s\n",
-                    SET_NAMES[s], n_dec, sec, tlog.c_str());
+        std::printf("FORCED_BF16_TEACHER set=%s decided=%d/384 log=%s\n",
+                    SET_NAMES[s], n_dec, tlog.c_str());
         std::fflush(stdout);
     }
 
@@ -1832,17 +1958,18 @@ int main(int argc, char** argv) {
 
     std::printf("BACKWARD_SWEEP_BEGIN B_bind=%d layers=%d linears=%d\n", B_bind, cfg.LAYERS, n_lin);
     std::fflush(stdout);
-    auto tb0 = std::chrono::steady_clock::now();
     {
         BwdScratch bwd(cfg);
         for (int b = 0; b < B_bind; ++b) {
+            teacher_clk.begin_step();
             const auto& bp = binds[static_cast<size_t>(b)];
             int seq_len = 63 + bp.step + 1;
             std::vector<int> pref(set_seqs[bp.set_idx][bp.prompt].begin(), set_seqs[bp.set_idx][bp.prompt].begin() + seq_len);
             run_exact_backward_for_binding_pos(eng, bwd, pref, bp.y1, bp.y2, b, B_bind, X_bind, G_bind);
+            m4_teacher_payload_bits += 2ULL * static_cast<uint64_t>(cfg.LAYERS) * layer_bf16_bits;
+            m4_teacher_overhead_bits += 2ULL * static_cast<uint64_t>(cfg.LAYERS * 2 * cfg.H * 16);
             if (((b + 1) % 10) == 0 || b + 1 == B_bind) {
-                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
-                std::printf("BACKWARD_PROGRESS %d/%d elapsed_s=%.1f\n", b + 1, B_bind, sec);
+                std::printf("BACKWARD_PROGRESS %d/%d\n", b + 1, B_bind);
                 std::fflush(stdout);
             }
         }
@@ -2091,7 +2218,38 @@ int main(int argc, char** argv) {
             fofs << line;
         }
     }
-    std::printf("WAVE3B_COSTATES_COMPLETE selected_profile=%s byte_share=%.4f calib=%s\n",
-                best_prof.c_str(), best_share, cal_path.c_str());
+    uint32_t pruned_cols_selected = 0u;
+    for (int j = 0; j < n_lin; ++j) {
+        int K_j = K_of[j % 4];
+        if (!best_k_cols.empty() && K_j > best_k_cols[j]) {
+            pruned_cols_selected += static_cast<uint32_t>(K_j - best_k_cols[j]);
+        }
+    }
+    CausalBitLedgerRecord64 teacher_m4{};
+    teacher_m4.overhead_structural_bits     = m4_teacher_overhead_bits;
+    teacher_m4.payload_useful_bits_moved    = m4_teacher_payload_bits;
+    teacher_m4.physical_line_or_sector_bits = ((m4_teacher_payload_bits + 255ULL) >> 8u) * 256ULL;
+    teacher_m4.speculative_or_pruned_bits   = 0ULL;
+    teacher_m4.committed_bits_generated     = m4_teacher_committed_bits + static_cast<uint64_t>(n_lin) * 64ULL;
+    teacher_m4.active_clocks_delta          = teacher_clk.finish();
+    teacher_m4.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECH_BF16_TEACHER_STR);
+    teacher_m4.stage_gate_id                = 70u;
+    teacher_m4.route_polarity_code          = GLINT_M4_POLARITY_POS;
+    teacher_m4.clock_and_plane_flags        = teacher_clk.plane_flags(GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_FLAG_COW_ZERO_BASE_COPY);
+    teacher_m4.atms_pruned_branch_count     = pruned_cols_selected;
+    uint8_t raw_tm4[64]{};
+    if (glint_causal_bit_ledger_encode_le(&teacher_m4, raw_tm4) != GLINT_PRIOR_OK ||
+        glint_causal_bit_ledger_decode_le(raw_tm4, 64u, &teacher_m4) != GLINT_PRIOR_OK) {
+        std::fprintf(stderr, "ERROR: Schema M4 teacher CausalBitLedgerRecord64 validation failed\n");
+        return 8;
+    }
+    {
+        std::ofstream m4f(out_dir + "/phi4_teacher_costate_m4.bin", std::ios::binary | std::ios::trunc);
+        m4f.write(reinterpret_cast<const char*>(raw_tm4), 64);
+    }
+
+    std::printf("WAVE3B_COSTATES_COMPLETE selected_profile=%s byte_share=%.4f m4_crc32c=0x%08x m4_clocks=%llu calib=%s\n",
+                best_prof.c_str(), best_share, teacher_m4.record_crc32c,
+                static_cast<unsigned long long>(teacher_m4.active_clocks_delta), cal_path.c_str());
     return 0;
 }

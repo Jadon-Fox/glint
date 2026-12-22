@@ -144,12 +144,74 @@ def test_causal_bit_ledger_record64_simd_and_fail_closed() raises:
     with assert_raises(contains="GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING"):
         _ = unlocked.to_bytes()
 
-    # 3. 0x07 OPEN with non-zero committed bits fails closed
+    # 3. 0x07 OPEN with non-zero committed bits (M4.5 > 0) fails closed
     var open_bad = rec
     open_bad.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07
+    open_bad.payload_useful_bits_moved = UInt64(0)
+    open_bad.speculative_or_pruned_bits = UInt64(0)
     open_bad.committed_bits_generated = UInt64(192)
     with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
         _ = open_bad.to_bytes()
+
+    # 4. 0x07 OPEN with non-zero payload bits (M4.2 > 0, M4.4 == 0, M4.5 == 0) fails closed on encode and decode
+    var open_m42 = rec
+    open_m42.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07
+    open_m42.payload_useful_bits_moved = UInt64(256)
+    open_m42.speculative_or_pruned_bits = UInt64(0)
+    open_m42.committed_bits_generated = UInt64(0)
+    with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
+        _ = open_m42.to_bytes()
+
+    var forged_m42 = wire.copy()
+    _write_u64_le_at(forged_m42, 8, UInt64(256))
+    _write_u64_le_at(forged_m42, 24, UInt64(0))
+    _write_u64_le_at(forged_m42, 32, UInt64(0))
+    forged_m42[54] = UInt8(0x07)
+    var crc_m42 = compute_castagnoli_crc32c(Span(forged_m42), 0, 60)
+    _write_u32_le_at(forged_m42, 60, crc_m42)
+    with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
+        _ = parse_causal_bit_ledger_record64(Span(forged_m42), 0)
+
+    # 5. 0x07 OPEN with non-zero speculative bits (M4.2 == 0, M4.4 > 0, M4.5 == 0) fails closed on encode and decode
+    var open_m44 = rec
+    open_m44.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07
+    open_m44.payload_useful_bits_moved = UInt64(0)
+    open_m44.speculative_or_pruned_bits = UInt64(128)
+    open_m44.committed_bits_generated = UInt64(0)
+    with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
+        _ = open_m44.to_bytes()
+
+    var forged_m44 = wire.copy()
+    _write_u64_le_at(forged_m44, 8, UInt64(0))
+    _write_u64_le_at(forged_m44, 24, UInt64(128))
+    _write_u64_le_at(forged_m44, 32, UInt64(0))
+    forged_m44[54] = UInt8(0x07)
+    var crc_m44 = compute_castagnoli_crc32c(Span(forged_m44), 0, 60)
+    _write_u32_le_at(forged_m44, 60, crc_m44)
+    with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
+        _ = parse_causal_bit_ledger_record64(Span(forged_m44), 0)
+
+    # 6. Valid 0x07 OPEN (M4.2 == 0 && M4.4 == 0 && M4.5 == 0) succeeds
+    var open_ok = rec
+    open_ok.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07
+    open_ok.payload_useful_bits_moved = UInt64(0)
+    open_ok.physical_line_or_sector_bits = UInt64(0)
+    open_ok.speculative_or_pruned_bits = UInt64(0)
+    open_ok.committed_bits_generated = UInt64(0)
+    var open_wire = open_ok.to_bytes()
+    var open_parsed = parse_causal_bit_ledger_record64(Span(open_wire), 0)
+    assert_equal(open_parsed.route_polarity_code, GLINT_M4_POLARITY_OPEN_0X07)
+    assert_equal(open_parsed.payload_useful_bits_moved, UInt64(0))
+    assert_equal(open_parsed.speculative_or_pruned_bits, UInt64(0))
+    assert_equal(open_parsed.committed_bits_generated, UInt64(0))
+
+    # 7. Canonical FNV-1a 32-bit mechanism_id_hash32 table parity
+    assert_equal(fnv1a32_mechanism_id("glint--binary-hanid-prior-reader"), UInt32(0x9914a002))
+    assert_equal(fnv1a32_mechanism_id("glint--fold-encode-cells"), UInt32(0xf9381a03))
+    assert_equal(fnv1a32_mechanism_id("glint--htile-unfold-mma"), UInt32(0x1f1e34ea))
+    assert_equal(fnv1a32_mechanism_id("glint--conditional-plug-refinement"), UInt32(0xd6a7e010))
+    assert_equal(fnv1a32_mechanism_id("glint--ring2-plug-dma-streamer"), UInt32(0x98135907))
+    assert_equal(fnv1a32_mechanism_id("glint--bf16-teacher-costate"), UInt32(0x2ae66833))
 
 
 def test_exact_rational_128bit_costate_ordering() raises:
@@ -226,8 +288,20 @@ def test_fail_closed_invariants() raises:
         _ = parse_hanid_prior_v1_bytes(Span(bad_den_zero))
 
     var forbidden_tmp = String("/") + String("tmp/hanid_prior_v1.bin")
-    with assert_raises(contains="Refusing forbidden system-temp"):
+    with assert_raises(contains="Refusing forbidden"):
         _ = load_hanid_prior_v1_file(forbidden_tmp)
+
+    var forbidden_var_tmp = String("/") + String("var/") + String("tmp/x")
+    with assert_raises(contains="Refusing forbidden"):
+        _ = load_hanid_prior_v1_file(forbidden_var_tmp)
+
+    var forbidden_dbl_tmp = String("//") + String("tmp/x")
+    with assert_raises(contains="Refusing forbidden"):
+        _ = load_hanid_prior_v1_file(forbidden_dbl_tmp)
+
+    var forbidden_trav = String("safe/../x")
+    with assert_raises(contains="Refusing forbidden"):
+        _ = load_hanid_prior_v1_file(forbidden_trav)
 
 
 def verify_cpp_sample_file(path: String) raises:

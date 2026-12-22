@@ -6,7 +6,7 @@
 from std.math import ceildiv, exp, log, sqrt, rsqrt, cos, sin, pow, round
 from std.sys import argv
 from std.time import perf_counter_ns
-from std.gpu import global_idx, thread_idx, block_idx
+from max.gpu import global_idx, thread_idx, block_idx
 from max.gpu.sync import barrier
 from max.gpu.memory import AddressSpace
 from std.memory import stack_allocation

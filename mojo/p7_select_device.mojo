@@ -5,7 +5,7 @@
 # Indices are written in ascending channel order (the correction sums in that order, so results match the host path exactly).
 # The count stays on the device (cnt) and is also logged per linear (cnt_log) for byte accounting.
 # select_topk: grid_dim=1, block_dim=1024, K <= 8192.  gather_rows_d: grid_dim=K, block_dim=128.
-from std.gpu import thread_idx, block_idx, global_idx, grid_dim
+from max.gpu import thread_idx, block_idx, global_idx, grid_dim
 from std.memory import stack_allocation
 from max.gpu.sync import barrier
 from max.gpu.memory import AddressSpace
@@ -247,8 +247,8 @@ def gather_rows_d4[
     var src = Int(idx[unsafe_offset=i]) * rw
     var dst = i * rw
     for w4 in range(Int(thread_idx.x), rw // 4, 128):
-        var v = plugk.unsafe_offset(src + 4 * w4).load[width=4, alignment=16]()
-        stage.unsafe_offset(dst + 4 * w4).store[alignment=16](v)
+        var v = plugk.unsafe_offset(src + 4 * w4).unsafe_load[width=4, alignment=16]()
+        stage.unsafe_offset(dst + 4 * w4).unsafe_store[alignment=16](v)
 
 # Split-over-channels correction: the selected channels are divided into KS contiguous chunks, one grid row each, so 8x more
 # blocks run than with one thread per output row walking every channel. Each chunk sums its channels in ascending order into
@@ -322,8 +322,8 @@ def gather_rows_p4[
         var src = Int(idx[unsafe_offset=i]) * rw
         var dst = i * rw
         for w4 in range(Int(thread_idx.x), rw // 4, 128):
-            var v = plugk.unsafe_offset(src + 4 * w4).load[width=4, alignment=16]()
-            stage.unsafe_offset(dst + 4 * w4).store[alignment=16](v)
+            var v = plugk.unsafe_offset(src + 4 * w4).unsafe_load[width=4, alignment=16]()
+            stage.unsafe_offset(dst + 4 * w4).unsafe_store[alignment=16](v)
 
 # Token-to-token selection overlap (read-only diagnostic, "ovl" mode): counts how many of this call's selected channels were also selected
 # by the same linear on the previous token (stamp = position + 1000; the flag array holds the stamp of the last selection of each channel).
@@ -384,8 +384,8 @@ def gather_rows_fix[
         if need[unsafe_offset=0] != 0:
             var base = c * rw
             for w4 in range(tid, rw // 4, 128):
-                var v = plugk.unsafe_offset(base + 4 * w4).load[width=4, alignment=16]()
-                stage.unsafe_offset(base + 4 * w4).store[alignment=16](v)
+                var v = plugk.unsafe_offset(base + 4 * w4).unsafe_load[width=4, alignment=16]()
+                stage.unsafe_offset(base + 4 * w4).unsafe_store[alignment=16](v)
         barrier()
 
 # apply_corr_ks reading channel-addressed staging: stage[c * (n / 2) + r / 2] instead of stage[i * (n / 2) + r / 2].
@@ -457,8 +457,8 @@ def apply_corr_kse[
     for i in range(lo, hi):
         var c = Int(idx[unsafe_offset=i])
         if (tid & 31) == 0 and r < nn:
-            var v = plug_host.unsafe_offset(c * half + (r >> 1)).load[width=16, alignment=16]()
-            sh.unsafe_offset(tid >> 1).store[alignment=1](v)
+            var v = plug_host.unsafe_offset(c * half + (r >> 1)).unsafe_load[width=16, alignment=16]()
+            sh.unsafe_offset(tid >> 1).unsafe_store[alignment=1](v)
         barrier()
         if r < nn:
             var h = Int((hole_k[unsafe_offset=c * half + (r >> 1)] >> UInt8(4 * (r & 1))) & UInt8(15))
@@ -598,8 +598,8 @@ def pool_assign[
         var src = c * rw
         var dst = s * rw
         for w4 in range(tid, rw // 4, 128):
-            var v = plugk.unsafe_offset(src + 4 * w4).load[width=4, alignment=16]()
-            pool.unsafe_offset(dst + 4 * w4).store[alignment=16](v)
+            var v = plugk.unsafe_offset(src + 4 * w4).unsafe_load[width=4, alignment=16]()
+            pool.unsafe_offset(dst + 4 * w4).unsafe_store[alignment=16](v)
 
 # apply_corr_ks reading the slot-indexed pool: the plug row of channel c is pool[slot_of[c] * (n / 2) + r / 2]. Channels without a slot are skipped.
 def apply_corr_ksp[

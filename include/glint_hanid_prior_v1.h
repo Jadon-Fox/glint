@@ -57,7 +57,21 @@ extern "C" {
 /* Schema M4 64-Byte CausalBitLedgerRecord64 Wire Constants */
 #define GLINT_M4_RECORD_BYTES             64u
 #define GLINT_M4_CRC_COVERED_BYTES        60u
+#define GLINT_M4_SCHEMA_STR               "schema-m4-causal-bit-ledger-64b/1"
 #define GLINT_M4_MECHANISM_ID_STR         "glint--binary-hanid-prior-reader"
+#define GLINT_M4_MECH_FOLD_ENCODE_STR     "glint--fold-encode-cells"
+#define GLINT_M4_MECH_HTILE_UNFOLD_STR    "glint--htile-unfold-mma"
+#define GLINT_M4_MECH_COND_PLUG_STR       "glint--conditional-plug-refinement"
+#define GLINT_M4_MECH_RING2_DMA_STR       "glint--ring2-plug-dma-streamer"
+#define GLINT_M4_MECH_BF16_TEACHER_STR    "glint--bf16-teacher-costate"
+
+#define GLINT_M4_HASH_PRIOR_READER        0x9914a002u
+#define GLINT_M4_HASH_FOLD_ENCODE         0xf9381a03u
+#define GLINT_M4_HASH_HTILE_UNFOLD        0x1f1e34eau
+#define GLINT_M4_HASH_COND_PLUG           0xd6a7e010u
+#define GLINT_M4_HASH_RING2_DMA           0x98135907u
+#define GLINT_M4_HASH_BF16_TEACHER        0x2ae66833u
+
 #define GLINT_M4_FNV1A32_OFFSET_BASIS     0x811C9DC5u
 #define GLINT_M4_FNV1A32_PRIME            0x01000193u
 
@@ -96,7 +110,8 @@ typedef enum GlintHanidPriorStatus {
     GLINT_PRIOR_ERR_RECORD_FLAGS = 13,
     GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING = 14,
     GLINT_M4_ERR_INVALID_POLARITY_CODE = 15,
-    GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED = 16
+    GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED = 16,
+    GLINT_M4_ERR_OPEN_0X07_NONZERO_DOWNSTREAM = 16
 } GlintHanidPriorStatus;
 
 typedef struct GLINT_PRIOR_STRUCT_ALIGN32 GlintHanidPriorHeaderV1 {
@@ -227,11 +242,16 @@ GLINT_PRIOR_HD static inline int glint_m4_polarity_valid(int8_t pol) {
             pol == GLINT_M4_POLARITY_OPEN_0X07) ? 1 : 0;
 }
 
-GLINT_PRIOR_HD static inline GlintHanidPriorStatus glint_causal_bit_ledger_encode_le(
-    const CausalBitLedgerRecord64 *rec,
-    uint8_t out_bytes[64])
+/* Constitutional Schema M4 Record Validator:
+ *   1. bit7 (GLINT_M4_FLAG_MVE_NOT_METER_LOCK = 0x80) MUST equal 1.
+ *   2. route_polarity_code MUST be in {-1, 0, +1, 0x07}.
+ *   3. When route_polarity_code == 0x07 (OPEN_0x07), enforces zero downstream causal bit flow:
+ *      M4.2 (payload_useful_bits_moved) == 0 && M4.4 (speculative_or_pruned_bits) == 0 && M4.5 (committed_bits_generated) == 0.
+ */
+GLINT_PRIOR_HD static inline GlintHanidPriorStatus glint_m4_validate_record(
+    const CausalBitLedgerRecord64 *rec)
 {
-    if (rec == NULL || out_bytes == NULL) {
+    if (rec == NULL) {
         return GLINT_PRIOR_ERR_NULL_OR_TRUNCATED;
     }
     if ((rec->clock_and_plane_flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) == 0u) {
@@ -240,8 +260,102 @@ GLINT_PRIOR_HD static inline GlintHanidPriorStatus glint_causal_bit_ledger_encod
     if (!glint_m4_polarity_valid(rec->route_polarity_code)) {
         return GLINT_M4_ERR_INVALID_POLARITY_CODE;
     }
-    if (rec->route_polarity_code == GLINT_M4_POLARITY_OPEN_0X07 && rec->committed_bits_generated != 0ULL) {
-        return GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED;
+    if (rec->route_polarity_code == GLINT_M4_POLARITY_OPEN_0X07 &&
+        (rec->payload_useful_bits_moved != 0ULL ||
+         rec->speculative_or_pruned_bits != 0ULL ||
+         rec->committed_bits_generated != 0ULL))
+    {
+        return GLINT_M4_ERR_OPEN_0X07_NONZERO_DOWNSTREAM;
+    }
+    return GLINT_PRIOR_OK;
+}
+
+/* Canonical C11/C++20 system-temp & parent-traversal path guard:
+ * Rejects NULL/empty paths, any '..' path segment, and normalized root prefixes
+ * matching /<t><m><p> or /<v><a><r>/<t><m><p> (including // collapsing and /./ segments).
+ */
+static inline int glint_is_forbidden_tmp_cstr(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return 1;
+    }
+    int is_abs = (path[0] == '/') ? 1 : 0;
+    int norm_seg_idx = 0;
+    int seg0_is_var = 0;
+    size_t i = 0u;
+    while (path[i] != '\0') {
+        while (path[i] == '/') {
+            ++i;
+        }
+        if (path[i] == '\0') {
+            break;
+        }
+        size_t start = i;
+        while (path[i] != '\0' && path[i] != '/') {
+            ++i;
+        }
+        size_t slen = i - start;
+        if (slen == 1u && path[start] == '.') {
+            continue;
+        }
+        if (slen == 2u && path[start] == '.' && path[start + 1u] == '.') {
+            return 1;
+        }
+        if (is_abs) {
+            if (norm_seg_idx == 0) {
+                if (slen == 3u && path[start] == 't' && path[start + 1u] == 'm' && path[start + 2u] == 'p') {
+                    return 1;
+                }
+                if (slen == 3u && path[start] == 'v' && path[start + 1u] == 'a' && path[start + 2u] == 'r') {
+                    seg0_is_var = 1;
+                }
+            } else if (norm_seg_idx == 1 && seg0_is_var) {
+                if (slen == 3u && path[start] == 't' && path[start + 1u] == 'm' && path[start + 2u] == 'p') {
+                    return 1;
+                }
+            }
+        }
+        ++norm_seg_idx;
+    }
+    return 0;
+}
+
+static inline uint64_t glint_m4_count_cpu_64b_lines(const void *ptr, size_t nbytes) {
+    if (ptr == NULL || nbytes == 0u) {
+        return 0ULL;
+    }
+    uintptr_t s = (uintptr_t)ptr;
+    uintptr_t e = s + (uintptr_t)nbytes - 1u;
+    return (uint64_t)((e >> 6u) - (s >> 6u) + 1u);
+}
+
+#if !defined(__CUDA_ARCH__)
+static inline uint64_t glint_m4_read_rdtscp(uint32_t *out_aux) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t lo = 0u, hi = 0u, aux = 0u;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    if (out_aux != NULL) {
+        *out_aux = aux;
+    }
+    return ((uint64_t)hi << 32u) | (uint64_t)lo;
+#else
+    if (out_aux != NULL) {
+        *out_aux = 0u;
+    }
+    return 0ULL;
+#endif
+}
+#endif
+
+GLINT_PRIOR_HD static inline GlintHanidPriorStatus glint_causal_bit_ledger_encode_le(
+    const CausalBitLedgerRecord64 *rec,
+    uint8_t out_bytes[64])
+{
+    if (rec == NULL || out_bytes == NULL) {
+        return GLINT_PRIOR_ERR_NULL_OR_TRUNCATED;
+    }
+    GlintHanidPriorStatus vst = glint_m4_validate_record(rec);
+    if (vst != GLINT_PRIOR_OK) {
+        return vst;
     }
     glint_prior_write_u64_le(out_bytes + 0u,  rec->overhead_structural_bits);
     glint_prior_write_u64_le(out_bytes + 8u,  rec->payload_useful_bits_moved);
@@ -270,30 +384,25 @@ GLINT_PRIOR_HD static inline GlintHanidPriorStatus glint_causal_bit_ledger_decod
     if (glint_prior_crc32c(raw_bytes, GLINT_M4_CRC_COVERED_BYTES) != expected_crc) {
         return GLINT_PRIOR_ERR_RECORD_CRC32C;
     }
-    int8_t pol = (int8_t)raw_bytes[54u];
-    uint8_t flags = raw_bytes[55u];
-    if ((flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) == 0u) {
-        return GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING;
+    CausalBitLedgerRecord64 tmp;
+    tmp.overhead_structural_bits     = glint_prior_read_u64_le(raw_bytes + 0u);
+    tmp.payload_useful_bits_moved    = glint_prior_read_u64_le(raw_bytes + 8u);
+    tmp.physical_line_or_sector_bits = glint_prior_read_u64_le(raw_bytes + 16u);
+    tmp.speculative_or_pruned_bits   = glint_prior_read_u64_le(raw_bytes + 24u);
+    tmp.committed_bits_generated     = glint_prior_read_u64_le(raw_bytes + 32u);
+    tmp.active_clocks_delta          = glint_prior_read_u64_le(raw_bytes + 40u);
+    tmp.mechanism_id_hash32          = glint_prior_read_u32_le(raw_bytes + 48u);
+    tmp.stage_gate_id                = glint_prior_read_u16_le(raw_bytes + 52u);
+    tmp.route_polarity_code          = (int8_t)raw_bytes[54u];
+    tmp.clock_and_plane_flags        = raw_bytes[55u];
+    tmp.atms_pruned_branch_count     = glint_prior_read_u32_le(raw_bytes + 56u);
+    tmp.record_crc32c                = expected_crc;
+
+    GlintHanidPriorStatus vst = glint_m4_validate_record(&tmp);
+    if (vst != GLINT_PRIOR_OK) {
+        return vst;
     }
-    if (!glint_m4_polarity_valid(pol)) {
-        return GLINT_M4_ERR_INVALID_POLARITY_CODE;
-    }
-    uint64_t committed = glint_prior_read_u64_le(raw_bytes + 32u);
-    if (pol == GLINT_M4_POLARITY_OPEN_0X07 && committed != 0ULL) {
-        return GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED;
-    }
-    out_rec->overhead_structural_bits    = glint_prior_read_u64_le(raw_bytes + 0u);
-    out_rec->payload_useful_bits_moved   = glint_prior_read_u64_le(raw_bytes + 8u);
-    out_rec->physical_line_or_sector_bits= glint_prior_read_u64_le(raw_bytes + 16u);
-    out_rec->speculative_or_pruned_bits  = glint_prior_read_u64_le(raw_bytes + 24u);
-    out_rec->committed_bits_generated    = committed;
-    out_rec->active_clocks_delta         = glint_prior_read_u64_le(raw_bytes + 40u);
-    out_rec->mechanism_id_hash32         = glint_prior_read_u32_le(raw_bytes + 48u);
-    out_rec->stage_gate_id               = glint_prior_read_u16_le(raw_bytes + 52u);
-    out_rec->route_polarity_code         = pol;
-    out_rec->clock_and_plane_flags       = flags;
-    out_rec->atms_pruned_branch_count    = glint_prior_read_u32_le(raw_bytes + 56u);
-    out_rec->record_crc32c               = expected_crc;
+    *out_rec = tmp;
     return GLINT_PRIOR_OK;
 }
 
@@ -488,6 +597,180 @@ static inline GlintHanidPriorStatus glint_hanid_prior_encode_record_le(
 } /* extern "C" */
 #endif
 
+#if defined(__cplusplus)
+#if defined(__linux__) && defined(__x86_64__) && !defined(__CUDA_ARCH__)
+#include <linux/perf_event.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace glint {
+namespace m4_cpu {
+
+/* Ring-3 T4 + W3 Dual-Tier Active Clock Reader:
+ *   Tier 1 (0x01): Linux perf_event_mmap_page Ring-3 seqlock RDPMC core cycles (when CAP_PERFMON / paranoid <= 2).
+ *   Tier 2 (0x02): Zero-privilege automatic fallback to x86-64 Invariant TSC RDTSCP + IA32_TSC_AUX migration bit (0x20).
+ */
+class DualTierActiveClockReader {
+public:
+    DualTierActiveClockReader() noexcept {
+#if defined(__linux__) && defined(__x86_64__) && !defined(__CUDA_ARCH__)
+        struct perf_event_attr pe;
+        memset(&pe, 0, sizeof(pe));
+        pe.type = PERF_TYPE_HARDWARE;
+        pe.size = sizeof(pe);
+        pe.config = PERF_COUNT_HW_CPU_CYCLES;
+        pe.disabled = 0;
+        pe.exclude_kernel = 1;
+        pe.exclude_hv = 1;
+        long fd = ::syscall(__NR_perf_event_open, &pe, 0, -1, -1, 0);
+        if (fd >= 0) {
+            long psz = ::sysconf(_SC_PAGESIZE);
+            size_t map_len = (psz > 0) ? static_cast<size_t>(psz) : 4096u;
+            void *mp = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, static_cast<int>(fd), 0);
+            if (mp != MAP_FAILED) {
+                const auto *pc = static_cast<const struct perf_event_mmap_page *>(mp);
+                if (pc->cap_user_rdpmc && pc->index > 0u) {
+                    fd_ = static_cast<int>(fd);
+                    mmap_ptr_ = mp;
+                    mmap_len_ = map_len;
+                    rdpmc_enabled_ = true;
+                    return;
+                }
+                ::munmap(mp, map_len);
+            }
+            ::close(static_cast<int>(fd));
+        }
+#endif
+    }
+
+    DualTierActiveClockReader(const DualTierActiveClockReader &) = delete;
+    DualTierActiveClockReader &operator=(const DualTierActiveClockReader &) = delete;
+
+    ~DualTierActiveClockReader() noexcept {
+#if defined(__linux__) && defined(__x86_64__) && !defined(__CUDA_ARCH__)
+        if (mmap_ptr_ != nullptr) {
+            ::munmap(mmap_ptr_, mmap_len_);
+            mmap_ptr_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    uint8_t clock_mode() const noexcept {
+        return rdpmc_enabled_ ? GLINT_M4_CLOCK_X86_RDPMC_CORE : GLINT_M4_CLOCK_X86_RDTSCP_TSC;
+    }
+
+    uint64_t read(uint32_t &out_aux) const noexcept {
+#if !defined(__CUDA_ARCH__)
+        uint64_t tsc = glint_m4_read_rdtscp(&out_aux);
+#if defined(__linux__) && defined(__x86_64__)
+        if (rdpmc_enabled_ && mmap_ptr_ != nullptr) {
+            const auto *pc = static_cast<const struct perf_event_mmap_page *>(mmap_ptr_);
+            for (int tries = 0; tries < 8; ++tries) {
+                uint32_t seq = __atomic_load_n(&pc->lock, __ATOMIC_ACQUIRE);
+                if ((seq & 1u) != 0u) continue;
+                __asm__ __volatile__("lfence" ::: "memory");
+                uint32_t idx = pc->index;
+                int64_t count = pc->offset;
+                uint16_t width = pc->pmc_width;
+                if (idx > 0u) {
+                    uint32_t lo = 0u, hi = 0u;
+                    uint32_t ecx = idx - 1u;
+                    __asm__ __volatile__("rdpmc" : "=a"(lo), "=d"(hi) : "c"(ecx));
+                    uint64_t pmc = (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+                    if (width > 0u && width < 64u) {
+                        pmc <<= (64u - width);
+                        count += (static_cast<int64_t>(pmc) >> (64u - width));
+                    } else {
+                        count += static_cast<int64_t>(pmc);
+                    }
+                }
+                __asm__ __volatile__("lfence" ::: "memory");
+                if (__atomic_load_n(&pc->lock, __ATOMIC_ACQUIRE) == seq && idx > 0u && count >= 0) {
+                    return static_cast<uint64_t>(count);
+                }
+            }
+        }
+#endif
+        return tsc;
+#else
+        out_aux = 0u;
+        return 0ULL;
+#endif
+    }
+
+private:
+    int fd_ = -1;
+    void *mmap_ptr_ = nullptr;
+    size_t mmap_len_ = 0u;
+    bool rdpmc_enabled_ = false;
+};
+
+/* W3 Dyadic Stride-64 Batch Active Clock Sampler (samples once per 64 steps -> ~0.16 ns/step, preserving ROB/LFB MLP). */
+struct Stride64ClockAccumulator {
+    DualTierActiveClockReader reader{};
+    uint64_t step_idx = 0ULL;
+    uint64_t batch_c0 = 0ULL;
+    uint64_t total_clocks = 0ULL;
+    uint32_t first_aux = 0u;
+    bool have_first = false;
+    bool migrated = false;
+
+    void begin_step() noexcept {
+        if ((step_idx & 63ULL) == 0ULL) {
+            uint32_t aux = 0u;
+            uint64_t c = reader.read(aux);
+            if (!have_first) {
+                first_aux = aux;
+                have_first = true;
+            } else if (aux != first_aux) {
+                migrated = true;
+            }
+            if (step_idx > 0ULL && c >= batch_c0) {
+                total_clocks += (c - batch_c0);
+            }
+            batch_c0 = c;
+        }
+        ++step_idx;
+    }
+
+    uint64_t finish() noexcept {
+        if (have_first) {
+            uint32_t aux = 0u;
+            uint64_t c = reader.read(aux);
+            if (aux != first_aux) {
+                migrated = true;
+            }
+            if (c >= batch_c0) {
+                total_clocks += (c - batch_c0);
+            }
+            batch_c0 = c;
+        }
+        return total_clocks;
+    }
+
+    uint8_t plane_flags(uint8_t extra_flags = 0u) const noexcept {
+        uint8_t f = static_cast<uint8_t>(
+            reader.clock_mode() |
+            GLINT_M4_FLAG_CPU_64B_LINE |
+            GLINT_M4_FLAG_MVE_NOT_METER_LOCK |
+            extra_flags);
+        if (migrated) {
+            f |= GLINT_M4_FLAG_CORE_NUMA_MIGRATED;
+        }
+        return f;
+    }
+};
+
+} // namespace m4_cpu
+} // namespace glint
+#endif /* __cplusplus && !__CUDA_ARCH__ */
+
 #if defined(__CUDACC__) && defined(__cplusplus)
 #include <cuda_runtime.h>
 
@@ -500,6 +783,125 @@ __device__ __forceinline__ uint64_t read_sm_clock64() noexcept {
     return clk;
 }
 
+/* Reusable 128-byte __shared__ CTA M4 epilogue (0 global atomics, 0 stack frame / lmem spills):
+ * Reduces per-warp counters across up to 8 warps (256 threads) using caller's 128 B s_epilogue[16],
+ * seals Castagnoli CRC32C over [0..60), and emits 1 64-byte CausalBitLedgerRecord64 to d_out[cta_linear_id].
+ */
+__device__ __forceinline__ void emit_cta_m4_epilogue_128b(
+    uint64_t s_epilogue[16],
+    uint32_t linear_tid,
+    uint32_t num_threads,
+    uint64_t w_m4_1_overhead,
+    uint64_t w_m4_2_payload,
+    uint64_t w_m4_3_sector,
+    uint64_t w_m4_4_speculative,
+    uint64_t w_m4_5_commit,
+    uint64_t w_clocks,
+    uint32_t w_pruned_branches,
+    uint32_t mechanism_id_hash32,
+    uint16_t stage_gate_id,
+    int8_t polarity,
+    CausalBitLedgerRecord64* __restrict__ d_out,
+    uint32_t cta_linear_id) noexcept
+{
+    const uint32_t lane = linear_tid & 31u;
+    const uint32_t wid = linear_tid >> 5u;
+    const uint32_t num_warps = (num_threads + 31u) >> 5u;
+
+    if (lane == 0u && wid < 8u) {
+        s_epilogue[wid * 2u + 0u] = w_m4_1_overhead;
+        s_epilogue[wid * 2u + 1u] = w_m4_2_payload;
+    }
+    __syncthreads();
+    uint64_t cta_m4_1 = 0ULL, cta_m4_2 = 0ULL;
+    if (wid == 0u) {
+        uint64_t a = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 0u] : 0ULL;
+        uint64_t b = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 1u] : 0ULL;
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            b += __shfl_down_sync(0xFFFFFFFFu, b, off);
+        }
+        cta_m4_1 = a;
+        cta_m4_2 = b;
+    }
+    __syncthreads();
+
+    if (lane == 0u && wid < 8u) {
+        s_epilogue[wid * 2u + 0u] = w_m4_3_sector;
+        s_epilogue[wid * 2u + 1u] = w_m4_4_speculative;
+    }
+    __syncthreads();
+    uint64_t cta_m4_3 = 0ULL, cta_m4_4 = 0ULL;
+    if (wid == 0u) {
+        uint64_t a = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 0u] : 0ULL;
+        uint64_t b = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 1u] : 0ULL;
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            b += __shfl_down_sync(0xFFFFFFFFu, b, off);
+        }
+        cta_m4_3 = a;
+        cta_m4_4 = b;
+    }
+    __syncthreads();
+
+    if (lane == 0u && wid < 8u) {
+        s_epilogue[wid * 2u + 0u] = w_m4_5_commit;
+        s_epilogue[wid * 2u + 1u] = w_clocks;
+    }
+    __syncthreads();
+    uint64_t cta_m4_5 = 0ULL, cta_clk = 0ULL;
+    if (wid == 0u) {
+        uint64_t a = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 0u] : 0ULL;
+        uint64_t b = (lane < num_warps && lane < 8u) ? s_epilogue[lane * 2u + 1u] : 0ULL;
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            const uint64_t ob = __shfl_down_sync(0xFFFFFFFFu, b, off);
+            if (ob > b) b = ob;
+        }
+        cta_m4_5 = a;
+        cta_clk = b;
+    }
+    __syncthreads();
+
+    if (lane == 0u && wid < 8u) {
+        s_epilogue[wid] = static_cast<uint64_t>(w_pruned_branches);
+    }
+    __syncthreads();
+
+    if (linear_tid == 0u && d_out != nullptr) {
+        uint32_t cta_pruned = 0u;
+        for (uint32_t i = 0u; i < num_warps && i < 8u; ++i) {
+            cta_pruned += static_cast<uint32_t>(s_epilogue[i]);
+        }
+        const uint8_t flg = static_cast<uint8_t>(
+            GLINT_M4_CLOCK_GPU_SM_CLOCK64 |
+            GLINT_M4_FLAG_GPU_32B_SECTOR |
+            GLINT_M4_FLAG_MVE_NOT_METER_LOCK);
+        const uint64_t word6 = static_cast<uint64_t>(mechanism_id_hash32) |
+                               (static_cast<uint64_t>(stage_gate_id) << 32u) |
+                               (static_cast<uint64_t>(static_cast<uint8_t>(polarity)) << 48u) |
+                               (static_cast<uint64_t>(flg) << 56u);
+        s_epilogue[0] = cta_m4_1;
+        s_epilogue[1] = cta_m4_2;
+        s_epilogue[2] = cta_m4_3;
+        s_epilogue[3] = cta_m4_4;
+        s_epilogue[4] = cta_m4_5;
+        s_epilogue[5] = cta_clk;
+        s_epilogue[6] = word6;
+        s_epilogue[7] = static_cast<uint64_t>(cta_pruned);
+
+        const uint32_t crc = glint_prior_crc32c(
+            reinterpret_cast<const uint8_t*>(s_epilogue), GLINT_M4_CRC_COVERED_BYTES);
+        s_epilogue[7] = static_cast<uint64_t>(cta_pruned) | (static_cast<uint64_t>(crc) << 32u);
+
+        uint64_t* dst64 = reinterpret_cast<uint64_t*>(&d_out[cta_linear_id]);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            dst64[w] = s_epilogue[w];
+        }
+    }
+}
+
 /* G2_WARP_LEADER_GATE_SHMEM Kernel for 32B-aligned GLNTPR01 Prior Records:
  *   - #pragma unroll 1 loop discipline keeping Ampere sm_86 register pressure <= 38 (<= 42 100%-occupancy ceiling).
  *   - Warp leader (lane == 0) reads %clock64 at entry/exit.
@@ -508,7 +910,7 @@ __device__ __forceinline__ uint64_t read_sm_clock64() noexcept {
  *   - __match_any_sync(active_mask, byte_addr >> 5) counts unique 32B GDDR6 sectors (M4.3 === M4.2 1.000x on 32B-aligned GLNTPR01).
  *   - Exact 128-byte __shared__ CTA epilogue (uint64_t s_epilogue[16]) -> 1 64-byte CausalBitLedgerRecord64 per CTA (0 atomics).
  */
-__global__
+__attribute__((unused)) static __global__
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
 __launch_bounds__(256, 6)
 #else

@@ -8,7 +8,7 @@ from std.ffi import OwnedDLHandle
 from std.sys import argv
 from std.math import ceildiv
 from std.time import perf_counter_ns
-from std.gpu import global_idx, thread_idx, block_idx
+from max.gpu import global_idx, thread_idx, block_idx
 def barrier():
     inlined_assembly["bar.sync 0;", NoneType, constraints=""]()
 

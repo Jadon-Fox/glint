@@ -26,16 +26,19 @@ namespace fs = std::filesystem;
 namespace glint::prior_v1 {
 
 inline bool is_forbidden_tmp_path(const std::string& p) {
-    if (p.empty()) return true;
-    const std::string sys_tmp = std::string("/") + "tmp";
-    const std::string sys_tmp_slash = sys_tmp + "/";
+    if (glint_is_forbidden_tmp_cstr(p.c_str()) != 0) {
+        return true;
+    }
     std::error_code ec;
     const std::string ns = fs::path(p).lexically_normal().string();
-    if (ns == sys_tmp || ns.rfind(sys_tmp_slash, 0U) == 0U) return true;
+    if (glint_is_forbidden_tmp_cstr(ns.c_str()) != 0) {
+        return true;
+    }
     const fs::path abs_p = fs::weakly_canonical(fs::path(p), ec);
     if (!ec) {
-        const std::string as = abs_p.string();
-        if (as == sys_tmp || as.rfind(sys_tmp_slash, 0U) == 0U) return true;
+        if (glint_is_forbidden_tmp_cstr(abs_p.string().c_str()) != 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -65,8 +68,9 @@ public:
         if (is_forbidden_tmp_path(path)) {
             throw std::invalid_argument("Refusing forbidden system-temp path: " + path);
         }
+        glint::m4_cpu::DualTierActiveClockReader clk_reader;
         uint32_t aux0 = 0U, aux1 = 0U;
-        const uint64_t tsc0 = read_cpu_tsc_cycles(aux0);
+        const uint64_t tsc0 = clk_reader.read(aux0);
 
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) {
@@ -110,9 +114,9 @@ public:
             }
         }
 
-        const uint64_t tsc1 = read_cpu_tsc_cycles(aux1);
+        const uint64_t tsc1 = clk_reader.read(aux1);
         if (out_cpu_ledger != nullptr) {
-            const uint64_t cache_lines = (static_cast<uint64_t>(sz) + 63ULL) / 64ULL;
+            const uint64_t cache_lines = glint_m4_count_cpu_64b_lines(mapped, sz);
             CausalBitLedgerRecord64 lrec{};
             lrec.overhead_structural_bits     = 256ULL + static_cast<uint64_t>(hdr.record_count) * 64ULL;
             lrec.payload_useful_bits_moved    = static_cast<uint64_t>(hdr.record_count) * 256ULL;
@@ -124,7 +128,7 @@ public:
             lrec.stage_gate_id                = 1U;
             lrec.route_polarity_code          = (hdr.record_count > 0U) ? GLINT_M4_POLARITY_POS : GLINT_M4_POLARITY_ZERO;
             uint8_t flg = static_cast<uint8_t>(
-                GLINT_M4_CLOCK_X86_RDTSCP_TSC |
+                clk_reader.clock_mode() |
                 GLINT_M4_FLAG_CPU_64B_LINE |
                 GLINT_M4_FLAG_COW_ZERO_BASE_COPY |
                 GLINT_M4_FLAG_MVE_NOT_METER_LOCK);
@@ -279,14 +283,100 @@ inline void verify_m4_cpu_contract() {
             throw std::runtime_error("M4 failed to reject missing MVE_NOT_METER_LOCK");
         }
     }
-    // Fail-closed 3: 0x07 OPEN with non-zero committed bits
+    // Fail-closed 3: 0x07 OPEN with non-zero committed bits (M4.5 > 0)
     {
         CausalBitLedgerRecord64 open_bad = rec;
         open_bad.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07;
+        open_bad.payload_useful_bits_moved = 0ULL;
+        open_bad.speculative_or_pruned_bits = 0ULL;
         open_bad.committed_bits_generated = 64ULL;
         if (glint_causal_bit_ledger_encode_le(&open_bad, wire) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
-            throw std::runtime_error("M4 failed to reject non-zero committed bits on 0x07 OPEN");
+            throw std::runtime_error("M4 failed to reject non-zero M4.5 committed bits on 0x07 OPEN");
         }
+    }
+    // Fail-closed 4: 0x07 OPEN with non-zero payload bits (M4.2 > 0, M4.4 == 0, M4.5 == 0) on both encode and decode
+    {
+        CausalBitLedgerRecord64 open_m42 = rec;
+        open_m42.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07;
+        open_m42.payload_useful_bits_moved = 256ULL;
+        open_m42.speculative_or_pruned_bits = 0ULL;
+        open_m42.committed_bits_generated = 0ULL;
+        if (glint_causal_bit_ledger_encode_le(&open_m42, wire) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
+            throw std::runtime_error("M4 encode failed to reject non-zero M4.2 payload bits on 0x07 OPEN");
+        }
+        uint8_t forged[64]{};
+        glint_prior_write_u64_le(forged + 0U, 256ULL);
+        glint_prior_write_u64_le(forged + 8U, 256ULL); // M4.2 > 0
+        glint_prior_write_u64_le(forged + 16U, 0ULL);
+        glint_prior_write_u64_le(forged + 24U, 0ULL);
+        glint_prior_write_u64_le(forged + 32U, 0ULL);
+        glint_prior_write_u64_le(forged + 40U, 12ULL);
+        glint_prior_write_u32_le(forged + 48U, rec.mechanism_id_hash32);
+        glint_prior_write_u16_le(forged + 52U, 6U);
+        forged[54U] = static_cast<uint8_t>(GLINT_M4_POLARITY_OPEN_0X07);
+        forged[55U] = rec.clock_and_plane_flags;
+        glint_prior_write_u32_le(forged + 56U, 8U);
+        glint_prior_write_u32_le(forged + 60U, glint_prior_crc32c(forged, GLINT_M4_CRC_COVERED_BYTES));
+        if (glint_causal_bit_ledger_decode_le(forged, 64U, &dec) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
+            throw std::runtime_error("M4 decode failed to reject non-zero M4.2 payload bits on 0x07 OPEN");
+        }
+    }
+    // Fail-closed 5: 0x07 OPEN with non-zero speculative bits (M4.2 == 0, M4.4 > 0, M4.5 == 0) on both encode and decode
+    {
+        CausalBitLedgerRecord64 open_m44 = rec;
+        open_m44.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07;
+        open_m44.payload_useful_bits_moved = 0ULL;
+        open_m44.speculative_or_pruned_bits = 128ULL;
+        open_m44.committed_bits_generated = 0ULL;
+        if (glint_causal_bit_ledger_encode_le(&open_m44, wire) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
+            throw std::runtime_error("M4 encode failed to reject non-zero M4.4 speculative bits on 0x07 OPEN");
+        }
+        uint8_t forged[64]{};
+        glint_prior_write_u64_le(forged + 0U, 256ULL);
+        glint_prior_write_u64_le(forged + 8U, 0ULL);
+        glint_prior_write_u64_le(forged + 16U, 0ULL);
+        glint_prior_write_u64_le(forged + 24U, 128ULL); // M4.4 > 0
+        glint_prior_write_u64_le(forged + 32U, 0ULL);
+        glint_prior_write_u64_le(forged + 40U, 12ULL);
+        glint_prior_write_u32_le(forged + 48U, rec.mechanism_id_hash32);
+        glint_prior_write_u16_le(forged + 52U, 6U);
+        forged[54U] = static_cast<uint8_t>(GLINT_M4_POLARITY_OPEN_0X07);
+        forged[55U] = rec.clock_and_plane_flags;
+        glint_prior_write_u32_le(forged + 56U, 8U);
+        glint_prior_write_u32_le(forged + 60U, glint_prior_crc32c(forged, GLINT_M4_CRC_COVERED_BYTES));
+        if (glint_causal_bit_ledger_decode_le(forged, 64U, &dec) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
+            throw std::runtime_error("M4 decode failed to reject non-zero M4.4 speculative bits on 0x07 OPEN");
+        }
+    }
+    // Valid 0x07 OPEN: M4.1 > 0, M4.2 == 0 && M4.4 == 0 && M4.5 == 0 MUST pass
+    {
+        CausalBitLedgerRecord64 open_ok = rec;
+        open_ok.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07;
+        open_ok.overhead_structural_bits = 256ULL;
+        open_ok.payload_useful_bits_moved = 0ULL;
+        open_ok.physical_line_or_sector_bits = 0ULL;
+        open_ok.speculative_or_pruned_bits = 0ULL;
+        open_ok.committed_bits_generated = 0ULL;
+        if (glint_causal_bit_ledger_encode_le(&open_ok, wire) != GLINT_PRIOR_OK ||
+            glint_causal_bit_ledger_decode_le(wire, 64U, &dec) != GLINT_PRIOR_OK) {
+            throw std::runtime_error("M4 rejected valid zero-downstream 0x07 OPEN record");
+        }
+    }
+    // Canonical path validator checks: /tmp, /var/tmp, //tmp, and .. traversal MUST fail closed
+    const std::string p_var_tmp = std::string("/") + "var/" + "tmp/x";
+    const std::string p_dbl_tmp = std::string("//") + "tmp/x";
+    const std::string p_trav    = std::string("safe/../") + "x";
+    if (!is_forbidden_tmp_path(p_var_tmp) || !is_forbidden_tmp_path(p_dbl_tmp) || !is_forbidden_tmp_path(p_trav)) {
+        throw std::runtime_error("Path validator failed to reject /var/tmp, //tmp, or .. traversal");
+    }
+    // FNV-1a canonical GLINT mechanism ID checks
+    if (glint_fnv1a32_cstr("glint--binary-hanid-prior-reader") != 0x9914a002U ||
+        glint_fnv1a32_cstr("glint--fold-encode-cells") != 0xf9381a03U ||
+        glint_fnv1a32_cstr("glint--htile-unfold-mma") != 0x1f1e34eaU ||
+        glint_fnv1a32_cstr("glint--conditional-plug-refinement") != 0xd6a7e010U ||
+        glint_fnv1a32_cstr("glint--ring2-plug-dma-streamer") != 0x98135907U ||
+        glint_fnv1a32_cstr("glint--bf16-teacher-costate") != 0x2ae66833U) {
+        throw std::runtime_error("GLINT FNV-1a 32-bit mechanism_id_hash32 mismatch");
     }
 }
 
