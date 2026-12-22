@@ -1,12 +1,20 @@
-# Native Binary HANID Relational Prior Reader (`hanid_prior_v1.bin`, `GLNTPR01`) for GLINT Mojo 1.0 Runtime (WC-6).
+# Native Binary HANID Relational Prior Reader (`hanid_prior_v1.bin`, `GLNTPR01`)
+# + Schema M4 64-Byte `CausalBitLedgerRecord64` for GLINT Mojo 1.0 Runtime (WC-6 + M4).
 # Strictly Mojo 1.0+ syntax (`def`, `var`, `comptime`, `std.*`) — zero Python on the progress path (Rule 05).
 #
-# Layout:
+# Layouts:
 #   Header 32 B: magic "GLNTPR01" [0..7], version=1 [8..11], record_count [12..15],
 #                open_0x07_folded_count==0 [16..19], forced_offset_count==0 [20..23],
 #                header_flags==0 [24..27], header_crc32c [28..31].
 #   Record 32 B: hanid64 [0..7], weight_num (Int64) [8..15], weight_den (UInt64 > 0) [16..23],
 #                flags [24..27], record_crc32c [28..31].
+#   CausalBitLedgerRecord64 (64 B little-endian POD / SIMD[DType.uint8, 64]):
+#                [0..8) overhead_structural_bits, [8..16) payload_useful_bits_moved,
+#                [16..24) physical_line_or_sector_bits, [24..32) speculative_or_pruned_bits,
+#                [32..40) committed_bits_generated, [40..48) active_clocks_delta,
+#                [48..52) mechanism_id_hash32, [52..54) stage_gate_id,
+#                [54] route_polarity_code, [55] clock_and_plane_flags,
+#                [56..60) atms_pruned_branch_count, [60..64) record_crc32c.
 
 from std.collections import Dict
 from std.pathlib import Path
@@ -19,6 +27,30 @@ comptime GLINT_PRIOR_FLAG_PLACED = UInt32(0x1)
 comptime GLINT_PRIOR_FLAG_DATUM_000 = UInt32(0x2)
 comptime GLINT_PRIOR_FLAGS_VALID_MASK = UInt32(0x3)
 
+# Schema M4 64-Byte CausalBitLedgerRecord64 Constants
+comptime GLINT_M4_RECORD_BYTES = 64
+comptime GLINT_M4_CRC_COVERED_BYTES = 60
+comptime GLINT_M4_MECHANISM_ID_STR = "glint--binary-hanid-prior-reader"
+comptime GLINT_M4_FNV1A32_OFFSET_BASIS = UInt32(0x811C9DC5)
+comptime GLINT_M4_FNV1A32_PRIME = UInt32(0x01000193)
+
+comptime GLINT_M4_CLOCK_ALGEBRAIC_STEP = UInt8(0x00)
+comptime GLINT_M4_CLOCK_X86_RDPMC_CORE = UInt8(0x01)
+comptime GLINT_M4_CLOCK_X86_RDTSCP_TSC = UInt8(0x02)
+comptime GLINT_M4_CLOCK_GPU_SM_CLOCK64 = UInt8(0x03)
+
+comptime GLINT_M4_FLAG_CPU_64B_LINE = UInt8(0x04)
+comptime GLINT_M4_FLAG_GPU_32B_SECTOR = UInt8(0x08)
+comptime GLINT_M4_FLAG_COW_ZERO_BASE_COPY = UInt8(0x10)
+comptime GLINT_M4_FLAG_CORE_NUMA_MIGRATED = UInt8(0x20)
+comptime GLINT_M4_FLAG_SINGLE_LFENCE = UInt8(0x40)
+comptime GLINT_M4_FLAG_MVE_NOT_METER_LOCK = UInt8(0x80)
+
+comptime GLINT_M4_POLARITY_NEG = Int8(-1)
+comptime GLINT_M4_POLARITY_ZERO = Int8(0)
+comptime GLINT_M4_POLARITY_POS = Int8(1)
+comptime GLINT_M4_POLARITY_OPEN_0X07 = Int8(0x07)
+
 
 def compute_castagnoli_crc32c(data: Span[UInt8, _], start: Int, length: Int) -> UInt32:
     var crc = UInt32(0xFFFFFFFF)
@@ -30,6 +62,17 @@ def compute_castagnoli_crc32c(data: Span[UInt8, _], start: Int, length: Int) -> 
             else:
                 crc = crc >> UInt32(1)
     return crc ^ UInt32(0xFFFFFFFF)
+
+
+def fnv1a32_mechanism_id(name: String) -> UInt32:
+    var h = GLINT_M4_FNV1A32_OFFSET_BASIS
+    for b in name.as_bytes():
+        h = (h ^ UInt32(b)) * GLINT_M4_FNV1A32_PRIME
+    return h
+
+
+def _read_u16_le(data: Span[UInt8, _], off: Int) -> UInt16:
+    return UInt16(data[off]) | (UInt16(data[off + 1]) << UInt16(8))
 
 
 def _read_u32_le(data: Span[UInt8, _], off: Int) -> UInt32:
@@ -53,6 +96,24 @@ def _read_i64_le(data: Span[UInt8, _], off: Int) -> Int64:
     return Int64(u)
 
 
+def _read_i8(b: UInt8) -> Int8:
+    if b >= UInt8(128):
+        return Int8(Int(b) - 256)
+    return Int8(Int(b))
+
+
+def _i8_to_u8(v: Int8) -> UInt8:
+    var iv = Int(v)
+    if iv < 0:
+        return UInt8(iv + 256)
+    return UInt8(iv)
+
+
+def _append_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & UInt16(0xFF)))
+    out.append(UInt8((v >> UInt16(8)) & UInt16(0xFF)))
+
+
 def _append_u32_le(mut out: List[UInt8], v: UInt32):
     out.append(UInt8(v & UInt32(0xFF)))
     out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
@@ -70,6 +131,112 @@ def _i64_to_u64_bits(v: Int64) -> UInt64:
         return UInt64(v)
     var plus_one = UInt64(-(v + Int64(1)))
     return (~plus_one)
+
+
+def _is_valid_m4_polarity(pol: Int8) -> Bool:
+    return (
+        pol == GLINT_M4_POLARITY_NEG
+        or pol == GLINT_M4_POLARITY_ZERO
+        or pol == GLINT_M4_POLARITY_POS
+        or pol == GLINT_M4_POLARITY_OPEN_0X07
+    )
+
+
+@fieldwise_init
+struct CausalBitLedgerRecord64(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
+    var overhead_structural_bits: UInt64
+    var payload_useful_bits_moved: UInt64
+    var physical_line_or_sector_bits: UInt64
+    var speculative_or_pruned_bits: UInt64
+    var committed_bits_generated: UInt64
+    var active_clocks_delta: UInt64
+    var mechanism_id_hash32: UInt32
+    var stage_gate_id: UInt16
+    var route_polarity_code: Int8
+    var clock_and_plane_flags: UInt8
+    var atms_pruned_branch_count: UInt32
+    var record_crc32c: UInt32
+
+    def is_coalesced_1x(self) -> Bool:
+        return self.physical_line_or_sector_bits == self.payload_useful_bits_moved
+
+    def clock_mode(self) -> UInt8:
+        return self.clock_and_plane_flags & UInt8(0x03)
+
+    def mve_not_meter_locked(self) -> Bool:
+        return (self.clock_and_plane_flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) != UInt8(0)
+
+    def to_bytes(self) raises -> List[UInt8]:
+        if not self.mve_not_meter_locked():
+            raise Error("GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING: bit7 MVE_NOT_METER_LOCK must equal 1")
+        if not _is_valid_m4_polarity(self.route_polarity_code):
+            raise Error("GLINT_M4_ERR_INVALID_POLARITY_CODE: invalid route_polarity_code")
+        if self.route_polarity_code == GLINT_M4_POLARITY_OPEN_0X07 and self.committed_bits_generated != UInt64(0):
+            raise Error("GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED: 0x07 OPEN requires 0 committed bits")
+
+        var out = List[UInt8](capacity=64)
+        _append_u64_le(out, self.overhead_structural_bits)
+        _append_u64_le(out, self.payload_useful_bits_moved)
+        _append_u64_le(out, self.physical_line_or_sector_bits)
+        _append_u64_le(out, self.speculative_or_pruned_bits)
+        _append_u64_le(out, self.committed_bits_generated)
+        _append_u64_le(out, self.active_clocks_delta)
+        _append_u32_le(out, self.mechanism_id_hash32)
+        _append_u16_le(out, self.stage_gate_id)
+        out.append(_i8_to_u8(self.route_polarity_code))
+        out.append(self.clock_and_plane_flags)
+        _append_u32_le(out, self.atms_pruned_branch_count)
+        var crc = compute_castagnoli_crc32c(Span(out), 0, GLINT_M4_CRC_COVERED_BYTES)
+        _append_u32_le(out, crc)
+        return out^
+
+    def to_simd64(self) raises -> SIMD[DType.uint8, 64]:
+        var raw = self.to_bytes()
+        var vec = SIMD[DType.uint8, 64](0)
+        for i in range(64):
+            vec[i] = raw[i]
+        return vec
+
+
+def parse_causal_bit_ledger_record64(raw: Span[UInt8, _], offset: Int = 0) raises -> CausalBitLedgerRecord64:
+    if len(raw) - offset < GLINT_M4_RECORD_BYTES:
+        raise Error("GLINT_PRIOR_ERR_NULL_OR_TRUNCATED: CausalBitLedgerRecord64 requires 64 bytes")
+    var expected_crc = _read_u32_le(raw, offset + 60)
+    var got_crc = compute_castagnoli_crc32c(raw, offset, GLINT_M4_CRC_COVERED_BYTES)
+    if got_crc != expected_crc:
+        raise Error("GLINT_PRIOR_ERR_RECORD_CRC32C: CausalBitLedgerRecord64 CRC32C mismatch")
+
+    var pol = _read_i8(raw[offset + 54])
+    var flags = raw[offset + 55]
+    if (flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) == UInt8(0):
+        raise Error("GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING: bit7 MVE_NOT_METER_LOCK must equal 1")
+    if not _is_valid_m4_polarity(pol):
+        raise Error("GLINT_M4_ERR_INVALID_POLARITY_CODE: invalid route_polarity_code")
+    var committed = _read_u64_le(raw, offset + 32)
+    if pol == GLINT_M4_POLARITY_OPEN_0X07 and committed != UInt64(0):
+        raise Error("GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED: 0x07 OPEN requires 0 committed bits")
+
+    return CausalBitLedgerRecord64(
+        _read_u64_le(raw, offset + 0),
+        _read_u64_le(raw, offset + 8),
+        _read_u64_le(raw, offset + 16),
+        _read_u64_le(raw, offset + 24),
+        committed,
+        _read_u64_le(raw, offset + 40),
+        _read_u32_le(raw, offset + 48),
+        _read_u16_le(raw, offset + 52),
+        pol,
+        flags,
+        _read_u32_le(raw, offset + 56),
+        expected_crc,
+    )
+
+
+def parse_causal_bit_ledger_simd64(vec: SIMD[DType.uint8, 64]) raises -> CausalBitLedgerRecord64:
+    var buf = List[UInt8](capacity=64)
+    for i in range(64):
+        buf.append(vec[i])
+    return parse_causal_bit_ledger_record64(Span(buf), 0)
 
 
 @fieldwise_init
@@ -155,6 +322,28 @@ struct GlintHanidPriorTableV1(Copyable, Movable):
         if idx < 0:
             raise Error("hanid64 not found in GLNTPR01 table: " + String(hanid64))
         return self.records[idx].copy()
+
+    def build_cpu_causal_bit_ledger(self, stage_gate_id: UInt16 = UInt16(1)) raises -> CausalBitLedgerRecord64:
+        var rec_cnt = UInt64(self.header.record_count)
+        var total_bytes = UInt64(32) + rec_cnt * UInt64(32)
+        var lines64 = (total_bytes + UInt64(63)) / UInt64(64)
+        var pol = GLINT_M4_POLARITY_POS if rec_cnt > UInt64(0) else GLINT_M4_POLARITY_ZERO
+        var raw_rec = CausalBitLedgerRecord64(
+            UInt64(256) + rec_cnt * UInt64(64),
+            rec_cnt * UInt64(256),
+            lines64 * UInt64(512),
+            UInt64(0),
+            rec_cnt * UInt64(192),
+            rec_cnt,
+            fnv1a32_mechanism_id(GLINT_M4_MECHANISM_ID_STR),
+            stage_gate_id,
+            pol,
+            GLINT_M4_CLOCK_ALGEBRAIC_STEP | GLINT_M4_FLAG_CPU_64B_LINE | GLINT_M4_FLAG_MVE_NOT_METER_LOCK,
+            UInt32(0),
+            UInt32(0),
+        )
+        var wire = raw_rec.to_bytes()
+        return parse_causal_bit_ledger_record64(Span(wire), 0)
 
 
 def parse_hanid_prior_v1_bytes(raw: Span[UInt8, _]) raises -> GlintHanidPriorTableV1:

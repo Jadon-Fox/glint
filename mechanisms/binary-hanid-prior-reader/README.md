@@ -21,7 +21,7 @@ Native 32-byte-aligned little-endian binary HANID relational prior sidecar reade
 
 ## Components
 
-- `include/glint_hanid_prior_v1.h`: C11 / C++20 / CUDA header-only ABI, CRC32C validator, encoder, and `__int128` exact-rational comparator.
-- `tools/glint_hanid_prior_verify.cpp`: C++20 read-only `mmap` table loader, CLI verifier (`--verify`), sample emitter (`--emit-sample`), and 12-case fail-closed `--self-test`.
-- `mojo/glint/hanid_prior.mojo`: Mojo 1.0 (`def`/`var`/`comptime`) struct, parser, encoder, file loader, and 128-bit exact-rational costate comparator.
-- `mojo/test_hanid_prior.mojo`: Mojo 1.0 `TestSuite` unit + cross-language C++20 wire-parity verifier.
+- `include/glint_hanid_prior_v1.h`: C11 / C++20 / CUDA header-only ABI, CRC32C validator, encoder, `__int128` exact-rational comparator, `Schema M4` `64-byte` `CausalBitLedgerRecord64`, and `G2_WARP_LEADER_GATE_SHMEM` (`%clock64` + `__match_any_sync` `32B` GDDR6 sector `1.000x` coalescing + `128 B` `__shared__` epilogue, `0` atomics).
+- `tools/glint_hanid_prior_verify.cpp`: C++20/CUDA read-only `mmap` table loader, CLI verifier (`--verify`), sample emitter (`--emit-sample`), `64 B` ledger emitter (`--emit-ledger`), and fail-closed `--self-test`.
+- `mojo/glint/hanid_prior.mojo`: Mojo 1.0 (`def`/`var`/`comptime`) `GlintHanidPriorTableV1` & `CausalBitLedgerRecord64` (`SIMD[DType.uint8, 64]`), parser, encoder, file loader, and 128-bit exact-rational costate comparator.
+- `mojo/test_hanid_prior.mojo`: Mojo 1.0 `TestSuite` unit + cross-language C++20/CUDA `GLNTPR01` & `CausalBitLedgerRecord64` wire-parity verifier.

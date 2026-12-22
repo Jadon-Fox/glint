@@ -1,11 +1,20 @@
-# Mojo 1.0 Verification Suite for Native Binary HANID Prior Reader (`hanid_prior_v1.bin`, `GLNTPR01`, WC-6).
+# Mojo 1.0 Verification Suite for Native Binary HANID Prior Reader (`hanid_prior_v1.bin`, `GLNTPR01`, WC-6)
+# & Schema M4 64-Byte `CausalBitLedgerRecord64`.
 # Run via:
-#   mojo run -I mojo mojo/test_hanid_prior.mojo [--verify-cpp-sample <path/to/cpp_sample.bin>]
+#   mojo run -I mojo mojo/test_hanid_prior.mojo [--verify-cpp-sample <sample.bin>] [--verify-cpp-ledger <ledger64.bin>]
 
 from std.sys import argv
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from glint.hanid_prior import (
+    CausalBitLedgerRecord64,
+    GLINT_M4_CLOCK_GPU_SM_CLOCK64,
+    GLINT_M4_FLAG_GPU_32B_SECTOR,
+    GLINT_M4_FLAG_MVE_NOT_METER_LOCK,
+    GLINT_M4_MECHANISM_ID_STR,
+    GLINT_M4_POLARITY_OPEN_0X07,
+    GLINT_M4_POLARITY_POS,
+    GLINT_M4_RECORD_BYTES,
     GLINT_PRIOR_FLAG_DATUM_000,
     GLINT_PRIOR_FLAG_PLACED,
     GLINT_PRIOR_STRIDE_BYTES,
@@ -13,7 +22,10 @@ from glint.hanid_prior import (
     GlintHanidPriorRecordV1,
     compute_castagnoli_crc32c,
     encode_hanid_prior_v1_bytes,
+    fnv1a32_mechanism_id,
     load_hanid_prior_v1_file,
+    parse_causal_bit_ledger_record64,
+    parse_causal_bit_ledger_simd64,
     parse_hanid_prior_v1_bytes,
 )
 
@@ -88,6 +100,57 @@ def test_roundtrip_encode_and_parse() raises:
     assert_equal(r0.weight_den, UInt64(1))
     assert_equal(r0.flags, GLINT_PRIOR_FLAG_PLACED | GLINT_PRIOR_FLAG_DATUM_000)
 
+    var cpu_led = tbl.build_cpu_causal_bit_ledger(UInt16(6))
+    assert_true(cpu_led.mve_not_meter_locked())
+    assert_equal(cpu_led.payload_useful_bits_moved, UInt64(3 * 256))
+    assert_equal(cpu_led.committed_bits_generated, UInt64(3 * 192))
+
+
+def test_causal_bit_ledger_record64_simd_and_fail_closed() raises:
+    var rec = CausalBitLedgerRecord64(
+        UInt64(256 + 52 * 64),
+        UInt64(52 * 256),
+        UInt64(52 * 256),
+        UInt64(0),
+        UInt64(52 * 192),
+        UInt64(418),
+        fnv1a32_mechanism_id(GLINT_M4_MECHANISM_ID_STR),
+        UInt16(6),
+        GLINT_M4_POLARITY_POS,
+        GLINT_M4_CLOCK_GPU_SM_CLOCK64 | GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_FLAG_MVE_NOT_METER_LOCK,
+        UInt32(96),
+        UInt32(0),
+    )
+    var wire = rec.to_bytes()
+    assert_equal(len(wire), GLINT_M4_RECORD_BYTES)
+
+    var simd_wire = rec.to_simd64()
+    var parsed = parse_causal_bit_ledger_simd64(simd_wire)
+    assert_true(parsed.is_coalesced_1x())
+    assert_equal(parsed.clock_mode(), GLINT_M4_CLOCK_GPU_SM_CLOCK64)
+    assert_true(parsed.mve_not_meter_locked())
+    assert_equal(parsed.atms_pruned_branch_count, UInt32(96))
+    assert_equal(parsed.mechanism_id_hash32, fnv1a32_mechanism_id("glint--binary-hanid-prior-reader"))
+
+    # 1. CRC32C tamper fails closed
+    var tampered = wire.copy()
+    tampered[40] = tampered[40] ^ UInt8(0x01)
+    with assert_raises(contains="GLINT_PRIOR_ERR_RECORD_CRC32C"):
+        _ = parse_causal_bit_ledger_record64(Span(tampered), 0)
+
+    # 2. Missing MVE_NOT_METER_LOCK bit 7 fails closed
+    var unlocked = rec
+    unlocked.clock_and_plane_flags = GLINT_M4_CLOCK_GPU_SM_CLOCK64 | GLINT_M4_FLAG_GPU_32B_SECTOR
+    with assert_raises(contains="GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING"):
+        _ = unlocked.to_bytes()
+
+    # 3. 0x07 OPEN with non-zero committed bits fails closed
+    var open_bad = rec
+    open_bad.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07
+    open_bad.committed_bits_generated = UInt64(192)
+    with assert_raises(contains="GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED"):
+        _ = open_bad.to_bytes()
+
 
 def test_exact_rational_128bit_costate_ordering() raises:
     var recs = _sample_records()
@@ -96,11 +159,9 @@ def test_exact_rational_128bit_costate_ordering() raises:
     assert_equal(recs[1].cmp_costate_q(recs[2]), 1)
     assert_equal(recs[2].cmp_costate_q(recs[0]), -1)
 
-    # Exact unreduced equivalence: 14/6 == 7/3
     var equiv = GlintHanidPriorRecordV1(UInt64(0x2500000000000099), Int64(14), UInt64(6), GLINT_PRIOR_FLAG_PLACED, UInt32(0))
     assert_equal(recs[1].cmp_costate_q(equiv), 0)
 
-    # 128-bit precision beyond Float64 mantissa (53 bits) and beyond 64-bit product overflow:
     var big_base = Int64(1) << Int64(61)
     var big_u = UInt64(1) << UInt64(61)
     var r_a = GlintHanidPriorRecordV1(UInt64(0x1000000000000001), big_base, big_u + UInt64(1), GLINT_PRIOR_FLAG_PLACED, UInt32(0))
@@ -108,7 +169,6 @@ def test_exact_rational_128bit_costate_ordering() raises:
     assert_equal(r_a.cmp_costate_q(r_b), -1)
     assert_equal(r_b.cmp_costate_q(r_a), 1)
 
-    # Negative signed numerators: -5/2 < -7/3 < 9/4
     var neg_a = GlintHanidPriorRecordV1(UInt64(0x1000000000000003), Int64(-5), UInt64(2), GLINT_PRIOR_FLAG_PLACED, UInt32(0))
     var neg_b = GlintHanidPriorRecordV1(UInt64(0x1000000000000004), Int64(-7), UInt64(3), GLINT_PRIOR_FLAG_PLACED, UInt32(0))
     assert_equal(neg_a.cmp_costate_q(neg_b), -1)
@@ -120,19 +180,16 @@ def test_fail_closed_invariants() raises:
     var recs = _sample_records()
     var valid = encode_hanid_prior_v1_bytes(Span(recs))
 
-    # 1. Bad magic
     var bad_magic = valid.copy()
     bad_magic[0] = UInt8(88)
     with assert_raises(contains="GLINT_PRIOR_ERR_BAD_MAGIC"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_magic))
 
-    # 2. Header CRC32C tamper
     var bad_hcrc = valid.copy()
     bad_hcrc[12] = bad_hcrc[12] ^ UInt8(1)
     with assert_raises(contains="GLINT_PRIOR_ERR_HEADER_CRC32C"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_hcrc))
 
-    # 3. open_0x07_folded_count != 0 fails closed even with recomputed header CRC32C
     var bad_open_cnt = valid.copy()
     _write_u32_le_at(bad_open_cnt, 16, UInt32(1))
     var hcrc_open = compute_castagnoli_crc32c(Span(bad_open_cnt), 0, 28)
@@ -140,7 +197,6 @@ def test_fail_closed_invariants() raises:
     with assert_raises(contains="GLINT_PRIOR_ERR_OPEN_0X07_FOLDED"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_open_cnt))
 
-    # 4. forced_offset_count != 0 fails closed even with recomputed header CRC32C
     var bad_forced = valid.copy()
     _write_u32_le_at(bad_forced, 20, UInt32(1))
     var hcrc_forced = compute_castagnoli_crc32c(Span(bad_forced), 0, 28)
@@ -148,7 +204,6 @@ def test_fail_closed_invariants() raises:
     with assert_raises(contains="GLINT_PRIOR_ERR_FORCED_OFFSET"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_forced))
 
-    # 5. Record with (hanid64 >> 56) == 0x07 fails closed even with recomputed record CRC32C
     var bad_rec_open = valid.copy()
     _write_u64_le_at(bad_rec_open, 32, (UInt64(0x07) << UInt64(56)) | UInt64(9))
     var rcrc_open = compute_castagnoli_crc32c(Span(bad_rec_open), 32, 28)
@@ -156,7 +211,6 @@ def test_fail_closed_invariants() raises:
     with assert_raises(contains="GLINT_PRIOR_ERR_HANID64_OPEN_0X07"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_rec_open))
 
-    # 6. Record with hanid64 == 0 fails closed
     var bad_rec_zero = valid.copy()
     _write_u64_le_at(bad_rec_zero, 32, UInt64(0))
     var rcrc_zero = compute_castagnoli_crc32c(Span(bad_rec_zero), 32, 28)
@@ -164,7 +218,6 @@ def test_fail_closed_invariants() raises:
     with assert_raises(contains="GLINT_PRIOR_ERR_HANID64_ZERO"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_rec_zero))
 
-    # 7. Record with weight_den == 0 fails closed
     var bad_den_zero = valid.copy()
     _write_u64_le_at(bad_den_zero, 32 + 16, UInt64(0))
     var rcrc_den = compute_castagnoli_crc32c(Span(bad_den_zero), 32, 28)
@@ -172,7 +225,6 @@ def test_fail_closed_invariants() raises:
     with assert_raises(contains="GLINT_PRIOR_ERR_WEIGHT_DEN_ZERO"):
         _ = parse_hanid_prior_v1_bytes(Span(bad_den_zero))
 
-    # 8. Forbidden system-temp path fails closed
     var forbidden_tmp = String("/") + String("tmp/hanid_prior_v1.bin")
     with assert_raises(contains="Refusing forbidden system-temp"):
         _ = load_hanid_prior_v1_file(forbidden_tmp)
@@ -194,9 +246,37 @@ def verify_cpp_sample_file(path: String) raises:
     print('{"ok":true,"cross_language_cpp_mojo_wire_parity":true,"bytes":' + String(len(cpp_bytes)) + "}")
 
 
+def verify_cpp_ledger_file(path: String) raises:
+    var raw = open(path, "r").read_bytes()
+    assert_equal(len(raw), GLINT_M4_RECORD_BYTES)
+    var led = parse_causal_bit_ledger_record64(Span(raw), 0)
+    assert_true(led.mve_not_meter_locked())
+    assert_equal(led.mechanism_id_hash32, fnv1a32_mechanism_id(GLINT_M4_MECHANISM_ID_STR))
+    assert_true(led.is_coalesced_1x())
+    assert_true(led.active_clocks_delta > UInt64(0))
+    var reencoded = led.to_bytes()
+    assert_equal(len(reencoded), 64)
+    for i in range(64):
+        assert_equal(raw[i], reencoded[i])
+    print(
+        '{"ok":true,"cross_language_cuda_mojo_m4_ledger_parity":true,"clocks":'
+        + String(led.active_clocks_delta)
+        + ',"m4_2":'
+        + String(led.payload_useful_bits_moved)
+        + ',"m4_3":'
+        + String(led.physical_line_or_sector_bits)
+        + ',"halted_open_lanes":'
+        + String(led.atms_pruned_branch_count)
+        + "}"
+    )
+
+
 def main() raises:
     var args = argv()
     if len(args) >= 3 and String(args[1]) == "--verify-cpp-sample":
         verify_cpp_sample_file(String(args[2]))
+        return
+    if len(args) >= 3 and String(args[1]) == "--verify-cpp-ledger":
+        verify_cpp_ledger_file(String(args[2]))
         return
     TestSuite.discover_tests[__functions_in_module()]().run()

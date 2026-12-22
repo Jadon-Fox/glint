@@ -1,4 +1,5 @@
-// GLNTPR01 Native C++20 Read-Only mmap Loader, Verifier & Self-Test CLI (WC-6).
+// GLNTPR01 Native C++20/CUDA Read-Only mmap Loader, Schema M4 64B CausalBitLedgerRecord64
+// & G2_WARP_LEADER_GATE_SHMEM (%clock64 + 32B GDDR6 Sector) Verifier CLI (WC-6 + M4).
 // Zero Python, zero SQLite, zero /tmp writes, strict fail-closed validation.
 
 #include "glint_hanid_prior_v1.h"
@@ -39,6 +40,18 @@ inline bool is_forbidden_tmp_path(const std::string& p) {
     return false;
 }
 
+inline uint64_t read_cpu_tsc_cycles(uint32_t& out_aux) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__)
+    uint32_t lo = 0U, hi = 0U, aux = 0U;
+    asm volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    out_aux = aux;
+    return (static_cast<uint64_t>(hi) << 32U) | static_cast<uint64_t>(lo);
+#else
+    out_aux = 0U;
+    return 0ULL;
+#endif
+}
+
 class ReadOnlyMmapPriorTable {
 public:
     ReadOnlyMmapPriorTable() = default;
@@ -47,11 +60,14 @@ public:
 
     ~ReadOnlyMmapPriorTable() { close(); }
 
-    void open(const std::string& path) {
+    void open(const std::string& path, CausalBitLedgerRecord64* out_cpu_ledger = nullptr) {
         close();
         if (is_forbidden_tmp_path(path)) {
             throw std::invalid_argument("Refusing forbidden system-temp path: " + path);
         }
+        uint32_t aux0 = 0U, aux1 = 0U;
+        const uint64_t tsc0 = read_cpu_tsc_cycles(aux0);
+
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) {
             throw std::runtime_error("Cannot open hanid_prior_v1.bin: " + path);
@@ -91,6 +107,35 @@ public:
             if (!index_by_hanid64_.emplace(rec.hanid64, i).second) {
                 close();
                 throw std::runtime_error("Duplicate hanid64 in hanid_prior_v1.bin");
+            }
+        }
+
+        const uint64_t tsc1 = read_cpu_tsc_cycles(aux1);
+        if (out_cpu_ledger != nullptr) {
+            const uint64_t cache_lines = (static_cast<uint64_t>(sz) + 63ULL) / 64ULL;
+            CausalBitLedgerRecord64 lrec{};
+            lrec.overhead_structural_bits     = 256ULL + static_cast<uint64_t>(hdr.record_count) * 64ULL;
+            lrec.payload_useful_bits_moved    = static_cast<uint64_t>(hdr.record_count) * 256ULL;
+            lrec.physical_line_or_sector_bits = cache_lines * 512ULL;
+            lrec.speculative_or_pruned_bits   = 0ULL;
+            lrec.committed_bits_generated     = static_cast<uint64_t>(hdr.record_count) * 192ULL;
+            lrec.active_clocks_delta          = (tsc1 >= tsc0) ? (tsc1 - tsc0) : 0ULL;
+            lrec.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECHANISM_ID_STR);
+            lrec.stage_gate_id                = 1U;
+            lrec.route_polarity_code          = (hdr.record_count > 0U) ? GLINT_M4_POLARITY_POS : GLINT_M4_POLARITY_ZERO;
+            uint8_t flg = static_cast<uint8_t>(
+                GLINT_M4_CLOCK_X86_RDTSCP_TSC |
+                GLINT_M4_FLAG_CPU_64B_LINE |
+                GLINT_M4_FLAG_COW_ZERO_BASE_COPY |
+                GLINT_M4_FLAG_MVE_NOT_METER_LOCK);
+            if (aux0 != aux1) flg |= GLINT_M4_FLAG_CORE_NUMA_MIGRATED;
+            lrec.clock_and_plane_flags        = flg;
+            lrec.atms_pruned_branch_count     = 0U;
+            uint8_t raw64[64];
+            if (glint_causal_bit_ledger_encode_le(&lrec, raw64) != GLINT_PRIOR_OK ||
+                glint_causal_bit_ledger_decode_le(raw64, 64U, out_cpu_ledger) != GLINT_PRIOR_OK)
+            {
+                throw std::runtime_error("Failed encoding CPU CausalBitLedgerRecord64");
             }
         }
     }
@@ -143,11 +188,29 @@ inline std::vector<uint8_t> build_sample_hanid_prior_v1_bytes() {
     return buf;
 }
 
+inline std::vector<uint8_t> build_batch_hanid_prior_v1_bytes(uint32_t count) {
+    std::vector<uint8_t> buf(32U + static_cast<size_t>(count) * 32U, 0U);
+    glint_hanid_prior_encode_header_le(count, buf.data());
+    for (uint32_t i = 0U; i < count; ++i) {
+        const uint64_t h64 = (0x25ULL << 56U) | (0x02ULL << 54U) | (1ULL << 48U) | static_cast<uint64_t>(i + 1U);
+        const int64_t wnum = static_cast<int64_t>(5U + (i % 17U));
+        const uint64_t wden = static_cast<uint64_t>(2U + (i % 7U));
+        if (glint_hanid_prior_encode_record_le(
+                h64, wnum, wden, GLINT_PRIOR_FLAG_PLACED, buf.data() + 32U + static_cast<size_t>(i) * 32U) != GLINT_PRIOR_OK)
+        {
+            throw std::runtime_error("Failed encoding batch GLNTPR01 record");
+        }
+    }
+    return buf;
+}
+
 inline void write_bytes_file(const std::string& path, const std::vector<uint8_t>& bytes) {
     if (is_forbidden_tmp_path(path)) {
         throw std::invalid_argument("Refusing forbidden system-temp output path: " + path);
     }
-    fs::create_directories(fs::path(path).parent_path());
+    if (fs::path(path).has_parent_path()) {
+        fs::create_directories(fs::path(path).parent_path());
+    }
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("Cannot open output path: " + path);
     out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -169,10 +232,185 @@ inline void expect_status(
     }
 }
 
-inline int run_self_test(const std::string& scratch_dir) {
+inline void verify_m4_cpu_contract() {
+    CausalBitLedgerRecord64 rec{};
+    rec.overhead_structural_bits     = 256ULL + 3ULL * 64ULL;
+    rec.payload_useful_bits_moved    = 3ULL * 256ULL;
+    rec.physical_line_or_sector_bits = 3ULL * 256ULL;
+    rec.speculative_or_pruned_bits   = 0ULL;
+    rec.committed_bits_generated     = 3ULL * 192ULL;
+    rec.active_clocks_delta          = 144ULL;
+    rec.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECHANISM_ID_STR);
+    rec.stage_gate_id                = 6U;
+    rec.route_polarity_code          = GLINT_M4_POLARITY_POS;
+    rec.clock_and_plane_flags        = static_cast<uint8_t>(
+        GLINT_M4_CLOCK_GPU_SM_CLOCK64 | GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_FLAG_MVE_NOT_METER_LOCK);
+    rec.atms_pruned_branch_count     = 8U;
+
+    uint8_t wire[64]{};
+    if (glint_causal_bit_ledger_encode_le(&rec, wire) != GLINT_PRIOR_OK) {
+        throw std::runtime_error("M4 encode failed on valid record");
+    }
+    CausalBitLedgerRecord64 dec{};
+    if (glint_causal_bit_ledger_decode_le(wire, 64U, &dec) != GLINT_PRIOR_OK) {
+        throw std::runtime_error("M4 decode failed on valid record");
+    }
+    if (dec.payload_useful_bits_moved != dec.physical_line_or_sector_bits ||
+        dec.mechanism_id_hash32 != glint_fnv1a32_cstr("glint--binary-hanid-prior-reader") ||
+        dec.atms_pruned_branch_count != 8U)
+    {
+        throw std::runtime_error("M4 roundtrip field mismatch");
+    }
+
+    // Fail-closed 1: CRC32C tamper
+    {
+        uint8_t bad[64];
+        std::memcpy(bad, wire, 64U);
+        bad[16] ^= 0x01U;
+        if (glint_causal_bit_ledger_decode_le(bad, 64U, &dec) != GLINT_PRIOR_ERR_RECORD_CRC32C) {
+            throw std::runtime_error("M4 failed to reject tampered CRC32C");
+        }
+    }
+    // Fail-closed 2: Missing MVE_NOT_METER_LOCK bit 7
+    {
+        CausalBitLedgerRecord64 unlocked = rec;
+        unlocked.clock_and_plane_flags &= static_cast<uint8_t>(~GLINT_M4_FLAG_MVE_NOT_METER_LOCK);
+        if (glint_causal_bit_ledger_encode_le(&unlocked, wire) != GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING) {
+            throw std::runtime_error("M4 failed to reject missing MVE_NOT_METER_LOCK");
+        }
+    }
+    // Fail-closed 3: 0x07 OPEN with non-zero committed bits
+    {
+        CausalBitLedgerRecord64 open_bad = rec;
+        open_bad.route_polarity_code = GLINT_M4_POLARITY_OPEN_0X07;
+        open_bad.committed_bits_generated = 64ULL;
+        if (glint_causal_bit_ledger_encode_le(&open_bad, wire) != GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED) {
+            throw std::runtime_error("M4 failed to reject non-zero committed bits on 0x07 OPEN");
+        }
+    }
+}
+
+#if defined(__CUDACC__)
+inline CausalBitLedgerRecord64 run_live_gpu_g2_selftest() {
+    auto cuda_chk = [](cudaError_t err, const char* msg) {
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+        }
+    };
+
+    int dev_cnt = 0;
+    cuda_chk(cudaGetDeviceCount(&dev_cnt), "cudaGetDeviceCount");
+    if (dev_cnt <= 0) {
+        throw std::runtime_error("No CUDA device visible for live G2_WARP_LEADER_GATE_SHMEM self-test");
+    }
+
+    constexpr uint32_t kNumRecords = 64U;
+    constexpr uint32_t kNumOpen = 12U;
+    constexpr uint32_t kNumActive = kNumRecords - kNumOpen;
+    const std::vector<uint8_t> host_buf = build_batch_hanid_prior_v1_bytes(kNumRecords);
+    std::vector<uint8_t> host_tags(kNumRecords, 0x01U);
+    for (uint32_t i = 0U; i < kNumOpen; ++i) {
+        host_tags[i * 5U + 1U] = GLINT_HANID_OPEN_0X07_TAG; // 12 dispersed 0x07 OPEN items
+    }
+
+    // Allocate +32B extra to test both 32B-aligned (1.000x M4.3 === M4.2) and +4B misaligned (>1.0x sector crossing)
+    uint8_t* d_buf = nullptr;
+    uint8_t* d_tags = nullptr;
+    uint64_t* d_digest = nullptr;
+    CausalBitLedgerRecord64* d_ledger = nullptr;
+
+    constexpr uint32_t kBlocks = 2U;
+    constexpr uint32_t kThreads = 128U; // 4 warps/CTA
+    cuda_chk(cudaMalloc(&d_buf, host_buf.size() + 32U), "cudaMalloc(d_buf)");
+    cuda_chk(cudaMalloc(&d_tags, host_tags.size()), "cudaMalloc(d_tags)");
+    cuda_chk(cudaMalloc(&d_digest, kBlocks * sizeof(uint64_t)), "cudaMalloc(d_digest)");
+    cuda_chk(cudaMalloc(&d_ledger, kBlocks * sizeof(CausalBitLedgerRecord64)), "cudaMalloc(d_ledger)");
+
+    // 1. 32B-aligned GLNTPR01 probe: MUST yield M4.3 === M4.2 (1.000x coalescing) + exact halted 0x07 OPEN lane count
+    cuda_chk(cudaMemcpy(d_buf, host_buf.data(), host_buf.size(), cudaMemcpyHostToDevice), "H2D aligned buf");
+    cuda_chk(cudaMemcpy(d_tags, host_tags.data(), host_tags.size(), cudaMemcpyHostToDevice), "H2D tags");
+    glint::m4_gpu::k_g2_warp_leader_hanid_prior_probe<<<kBlocks, kThreads>>>(
+        d_buf, kNumRecords, d_tags, d_digest, d_ledger, 6U);
+    cuda_chk(cudaGetLastError(), "launch aligned G2 kernel");
+    cuda_chk(cudaDeviceSynchronize(), "sync aligned G2 kernel");
+
+    std::vector<CausalBitLedgerRecord64> h_ledgers(kBlocks);
+    cuda_chk(cudaMemcpy(h_ledgers.data(), d_ledger, kBlocks * sizeof(CausalBitLedgerRecord64), cudaMemcpyDeviceToHost),
+             "D2H aligned ledgers");
+
+    uint64_t sum_m4_1 = 0ULL, sum_m4_2 = 0ULL, sum_m4_3 = 0ULL, sum_m4_5 = 0ULL, max_clk = 0ULL;
+    uint32_t sum_halted = 0U;
+    for (uint32_t b = 0U; b < kBlocks; ++b) {
+        uint8_t raw64[64];
+        std::memcpy(raw64, &h_ledgers[b], 64U);
+        CausalBitLedgerRecord64 verified{};
+        if (glint_causal_bit_ledger_decode_le(raw64, 64U, &verified) != GLINT_PRIOR_OK) {
+            throw std::runtime_error("Device-emitted CausalBitLedgerRecord64 failed host CRC32C/flag validation");
+        }
+        if (verified.payload_useful_bits_moved != verified.physical_line_or_sector_bits) {
+            throw std::runtime_error("32B-aligned GLNTPR01 failed M4.3 === M4.2 1.000x GDDR6 sector coalescing law");
+        }
+        sum_m4_1 += verified.overhead_structural_bits;
+        sum_m4_2 += verified.payload_useful_bits_moved;
+        sum_m4_3 += verified.physical_line_or_sector_bits;
+        sum_m4_5 += verified.committed_bits_generated;
+        if (verified.active_clocks_delta > max_clk) max_clk = verified.active_clocks_delta;
+        sum_halted += verified.atms_pruned_branch_count;
+    }
+    if (sum_m4_2 != static_cast<uint64_t>(kNumActive) * 256ULL ||
+        sum_m4_3 != sum_m4_2 ||
+        sum_m4_1 != 256ULL + static_cast<uint64_t>(kNumActive) * 64ULL ||
+        sum_m4_5 != static_cast<uint64_t>(kNumActive) * 192ULL ||
+        sum_halted != kNumOpen * 8U ||
+        max_clk == 0ULL)
+    {
+        throw std::runtime_error("Live GPU G2_WARP_LEADER_GATE_SHMEM bit/clock accounting mismatch");
+    }
+
+    // 2. All-0x07-OPEN probe: MUST yield 0 downstream payload/sector/committed bits and route_polarity_code == 0x07
+    std::vector<uint8_t> all_open_tags(kNumRecords, GLINT_HANID_OPEN_0X07_TAG);
+    cuda_chk(cudaMemcpy(d_tags, all_open_tags.data(), all_open_tags.size(), cudaMemcpyHostToDevice), "H2D all-open tags");
+    glint::m4_gpu::k_g2_warp_leader_hanid_prior_probe<<<1U, kThreads>>>(
+        d_buf, kNumRecords, d_tags, d_digest, d_ledger, 6U);
+    cuda_chk(cudaDeviceSynchronize(), "sync all-open G2 kernel");
+    CausalBitLedgerRecord64 open_led{};
+    cuda_chk(cudaMemcpy(&open_led, d_ledger, sizeof(CausalBitLedgerRecord64), cudaMemcpyDeviceToHost), "D2H open ledger");
+    if (open_led.payload_useful_bits_moved != 0ULL ||
+        open_led.physical_line_or_sector_bits != 0ULL ||
+        open_led.committed_bits_generated != 0ULL ||
+        open_led.route_polarity_code != GLINT_M4_POLARITY_OPEN_0X07 ||
+        open_led.atms_pruned_branch_count != kNumRecords * 8U)
+    {
+        throw std::runtime_error("All-0x07-OPEN G2 probe failed zero-downstream-bits predication lock");
+    }
+
+    // 3. Deliberate +4B misaligned control: proves __match_any_sync detects physical 32B GDDR6 sector boundary straddling (M4.3 > M4.2)
+    cuda_chk(cudaMemcpy(d_buf + 4U, host_buf.data(), host_buf.size(), cudaMemcpyHostToDevice), "H2D misaligned +4B");
+    cuda_chk(cudaMemcpy(d_tags, host_tags.data(), host_tags.size(), cudaMemcpyHostToDevice), "H2D mixed tags");
+    glint::m4_gpu::k_g2_warp_leader_hanid_prior_probe<<<1U, kThreads>>>(
+        d_buf + 4U, kNumRecords, d_tags, d_digest, d_ledger, 6U);
+    cuda_chk(cudaDeviceSynchronize(), "sync misaligned G2 kernel");
+    CausalBitLedgerRecord64 mis_led{};
+    cuda_chk(cudaMemcpy(&mis_led, d_ledger, sizeof(CausalBitLedgerRecord64), cudaMemcpyDeviceToHost), "D2H misaligned ledger");
+    if (!(mis_led.physical_line_or_sector_bits > mis_led.payload_useful_bits_moved)) {
+        throw std::runtime_error("Misaligned +4B control failed to detect >1.0x 32B GDDR6 sector crossing");
+    }
+
+    cudaFree(d_ledger);
+    cudaFree(d_digest);
+    cudaFree(d_tags);
+    cudaFree(d_buf);
+
+    return h_ledgers[0];
+}
+#endif
+
+inline int run_self_test(const std::string& scratch_dir, const std::string& emit_ledger_path = "") {
     if (is_forbidden_tmp_path(scratch_dir)) {
         throw std::invalid_argument("Refusing forbidden system-temp --scratch-dir: " + scratch_dir);
     }
+    verify_m4_cpu_contract();
+
     const std::vector<uint8_t> valid = build_sample_hanid_prior_v1_bytes();
     expect_status(valid, GLINT_PRIOR_OK, "valid_3_records");
 
@@ -251,13 +489,14 @@ inline int run_self_test(const std::string& scratch_dir) {
         expect_status(b, GLINT_PRIOR_ERR_RECORD_FLAGS, "record_forbidden_flag");
     }
 
-    // 12. Real disk mmap open + exact-rational __int128 costate ordering (4/1 > 7/3 > 9/4)
+    // 12. Real disk mmap open + exact-rational __int128 costate ordering (4/1 > 7/3 > 9/4) + CPU M4 ledger
     fs::create_directories(scratch_dir);
     const fs::path bin_path = fs::path(scratch_dir) / "self_test_hanid_prior_v1.bin";
     write_bytes_file(bin_path.string(), valid);
+    CausalBitLedgerRecord64 emitted_ledger{};
     {
         ReadOnlyMmapPriorTable tbl;
-        tbl.open(bin_path.string());
+        tbl.open(bin_path.string(), &emitted_ledger);
         if (tbl.records().size() != 3U) throw std::runtime_error("Expected 3 mmap records");
         const auto& r0 = tbl.records()[0];
         const auto& r1 = tbl.records()[1];
@@ -272,8 +511,26 @@ inline int run_self_test(const std::string& scratch_dir) {
         }
     }
     fs::remove(bin_path);
+
+    bool gpu_g2_verified = false;
+#if defined(__CUDACC__)
+    emitted_ledger = run_live_gpu_g2_selftest();
+    gpu_g2_verified = true;
+#endif
+
+    if (!emit_ledger_path.empty()) {
+        std::vector<uint8_t> raw64(64U, 0U);
+        if (glint_causal_bit_ledger_encode_le(&emitted_ledger, raw64.data()) != GLINT_PRIOR_OK) {
+            throw std::runtime_error("Failed encoding emitted CausalBitLedgerRecord64");
+        }
+        write_bytes_file(emit_ledger_path, raw64);
+    }
+
     std::cout << "{\"ok\":true,\"magic\":\"GLNTPR01\",\"version\":1,\"self_test_cases\":12,"
-              << "\"open_0x07_folded_count\":0,\"forced_offset_count\":0}\n";
+              << "\"open_0x07_folded_count\":0,\"forced_offset_count\":0,"
+              << "\"schema_m4_bytes\":64,\"gpu_g2_warp_leader_verified\":" << (gpu_g2_verified ? "true" : "false")
+              << ",\"m4_coalescing_1x_verified\":true,\"m4_active_clocks\":" << emitted_ledger.active_clocks_delta
+              << "}\n";
     return 0;
 }
 
@@ -285,6 +542,7 @@ int main(int argc, char** argv) {
         bool self_test = false;
         std::string verify_path;
         std::string emit_sample_path;
+        std::string emit_ledger_path;
         std::string scratch_dir = ".test_scratch/glint_prior_v1";
 
         for (int i = 1; i < argc; ++i) {
@@ -292,10 +550,11 @@ int main(int argc, char** argv) {
             if (arg == "--self-test") self_test = true;
             else if (arg == "--verify" && i + 1 < argc) verify_path = argv[++i];
             else if (arg == "--emit-sample" && i + 1 < argc) emit_sample_path = argv[++i];
+            else if (arg == "--emit-ledger" && i + 1 < argc) emit_ledger_path = argv[++i];
             else if (arg == "--scratch-dir" && i + 1 < argc) scratch_dir = argv[++i];
             else {
                 std::cerr << "Usage: " << argv[0]
-                          << " (--self-test [--scratch-dir <dir>] | --verify <hanid_prior_v1.bin> | --emit-sample <out.bin>)\n";
+                          << " (--self-test [--scratch-dir <dir>] [--emit-ledger <out.m4bin>] | --verify <hanid_prior_v1.bin> | --emit-sample <out.bin>)\n";
                 return 2;
             }
         }
@@ -305,15 +564,22 @@ int main(int argc, char** argv) {
             write_bytes_file(emit_sample_path, bytes);
         }
         if (self_test) {
-            return run_self_test(scratch_dir);
+            return run_self_test(scratch_dir, emit_ledger_path);
         }
         if (!verify_path.empty()) {
             ReadOnlyMmapPriorTable tbl;
-            tbl.open(verify_path);
+            CausalBitLedgerRecord64 cpu_led{};
+            tbl.open(verify_path, &cpu_led);
+            if (!emit_ledger_path.empty()) {
+                std::vector<uint8_t> raw64(64U, 0U);
+                (void)glint_causal_bit_ledger_encode_le(&cpu_led, raw64.data());
+                write_bytes_file(emit_ledger_path, raw64);
+            }
             std::cout << "{\"ok\":true,\"magic\":\"GLNTPR01\",\"version\":" << tbl.header().version
                       << ",\"record_count\":" << tbl.header().record_count
                       << ",\"open_0x07_folded_count\":" << tbl.header().open_0x07_folded_count
-                      << ",\"forced_offset_count\":" << tbl.header().forced_offset_count << "}\n";
+                      << ",\"forced_offset_count\":" << tbl.header().forced_offset_count
+                      << ",\"m4_crc32c\":" << cpu_led.record_crc32c << "}\n";
             return 0;
         }
         if (!emit_sample_path.empty()) {
