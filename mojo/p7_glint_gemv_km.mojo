@@ -6,7 +6,7 @@
 # Requires n % 8 == 0, K % (64 * ksg) == 0. Parent-only: the 16 parent values come from cells[h * 16] and are replicated per lane (bank-conflict free).
 # Same per-element expression as glint_gemv_fast (acc += (parent * scale) * x, f32); the SUMMATION ORDER differs (sequential over channels inside a
 # slice, slices combined in order), so outputs are not bit-identical to it and must be re-validated on the recorded gate.
-from std.gpu import thread_idx, block_idx, global_idx
+from max.gpu import thread_idx, block_idx, global_idx
 from std.memory import stack_allocation
 from max.gpu.sync import barrier
 from max.gpu.memory import AddressSpace

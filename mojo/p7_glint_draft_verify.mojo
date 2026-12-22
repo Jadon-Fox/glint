@@ -10,14 +10,14 @@
 #   5. First-class Unfold, Regime-2 H2D, Copy-Engine Plug DMA, Pin-Conflict & KV-Velocity JSONL Telemetry + Behavioral Self-Tests.
 
 from std.math import ceildiv, exp, log, sqrt, rsqrt, cos, sin, pow, abs
-from std.sys import argv, exit
+from std.sys import argv, exit, inlined_assembly
 from std.os import getenv
 from std.pathlib import Path
 from std.time import perf_counter_ns
 from std.memory import stack_allocation, bitcast
 from std.atomic import Atomic, Ordering, fence
-from std.gpu import global_idx, thread_idx, block_idx
-from std.gpu.primitives import warp
+from max.gpu import global_idx, thread_idx, block_idx
+from max.gpu.primitives import warp
 from max.gpu.sync import barrier
 from max.gpu.memory import AddressSpace
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, DeviceStream, DeviceEvent
@@ -29,13 +29,91 @@ from glint.config import (
     ModelConfig, SplitConfig, ArenaGeom, LayerPackLayout, ShardSet,
     compute_attributable_vram_bytes, parse_uint, parse_ints, parse_f64_simple, parse_rlimit_memlock_kib,
 )
+from glint.hanid_prior import (
+    CausalBitLedgerRecord64,
+    GLINT_M4_CLOCK_GPU_SM_CLOCK64,
+    GLINT_M4_FLAG_CPU_64B_LINE,
+    GLINT_M4_FLAG_GPU_32B_SECTOR,
+    GLINT_M4_FLAG_MVE_NOT_METER_LOCK,
+    GLINT_M4_HASH_COND_PLUG,
+    GLINT_M4_HASH_RING2_DMA,
+    GLINT_M4_POLARITY_OPEN_0X07,
+    GLINT_M4_POLARITY_POS,
+    GLINT_M4_POLARITY_ZERO,
+    GLINT_M4_SCHEMA_STR,
+    format_hex_u32,
+    parse_causal_bit_ledger_simd64,
+    validate_glint_io_path,
+)
 
 comptime NCH = 8
 comptime MAX_K = 20
-comptime BCOL = 8
+comptime BCOL = 2
 comptime KSL_MAX = 512
 comptime SB = 1024
-comptime REF_CTX = 96
+comptime REF_CTX_MIN = 96
+
+@always_inline
+def read_sm_clock64() -> UInt64:
+    return inlined_assembly[
+        "mov.u64 $0, %clock64;",
+        UInt64,
+        constraints="=l",
+        has_side_effect=True,
+    ]()
+
+# GPU-side Castagnoli CRC32C (0x82F63B78) + 128 B __shared__ CTA M4 CausalBitLedgerRecord64 sealer (0 atomics).
+def seal_m4_ledger_gpu_kernel[
+    oo: MutOrigin
+](
+    out_wire64: MutPointer[UInt8, oo],
+    m4_1: UInt64,
+    m4_2: UInt64,
+    m4_3: UInt64,
+    m4_4: UInt64,
+    m4_5: UInt64,
+    active_clocks: UInt64,
+    mech_hash32: UInt32,
+    stage_gate_id: UInt16,
+    polarity_u8: UInt8,
+    flags_u8: UInt8,
+    pruned_branches: UInt32,
+):
+    var tid = Int(thread_idx.x)
+    var s_epilogue = stack_allocation[16, UInt64, address_space=AddressSpace.SHARED]()
+    if tid == 0:
+        var clk0 = read_sm_clock64()
+        var word6 = (
+            UInt64(mech_hash32)
+            | (UInt64(stage_gate_id) << UInt64(32))
+            | (UInt64(polarity_u8) << UInt64(48))
+            | (UInt64(flags_u8) << UInt64(56))
+        )
+        s_epilogue[unsafe_offset=0] = m4_1
+        s_epilogue[unsafe_offset=1] = m4_2
+        s_epilogue[unsafe_offset=2] = m4_3
+        s_epilogue[unsafe_offset=3] = m4_4
+        s_epilogue[unsafe_offset=4] = m4_5
+        var clk1 = read_sm_clock64()
+        var seal_clk = (clk1 - clk0) if clk1 >= clk0 else UInt64(0)
+        s_epilogue[unsafe_offset=5] = active_clocks if active_clocks > UInt64(0) else seal_clk
+        s_epilogue[unsafe_offset=6] = word6
+        s_epilogue[unsafe_offset=7] = UInt64(pruned_branches)
+        var s_bytes = s_epilogue.unsafe_bitcast[UInt8]()
+        var crc = UInt32(0xFFFF_FFFF)
+        for i in range(60):
+            crc ^= UInt32(s_bytes[unsafe_offset=i])
+            for _ in range(8):
+                if (crc & UInt32(1)) != UInt32(0):
+                    crc = (crc >> UInt32(1)) ^ UInt32(0x82F6_3B78)
+                else:
+                    crc = crc >> UInt32(1)
+        crc ^= UInt32(0xFFFF_FFFF)
+        s_epilogue[unsafe_offset=7] = UInt64(pruned_branches) | (UInt64(crc) << UInt64(32))
+    barrier()
+    if tid < 8:
+        var dst64 = out_wire64.unsafe_bitcast[UInt64]()
+        dst64[unsafe_offset=tid] = s_epilogue[unsafe_offset=tid]
 
 @always_inline
 def hash_set_idx(ch: Int, n_sets: Int) -> Int:
@@ -308,17 +386,22 @@ def swiglu_m[
     dstb[unsafe_offset=idx] = val.cast[DType.bfloat16]()
 
 def glint_gemv_km_m[
-    ho: ImmOrigin, so: ImmOrigin, to: ImmOrigin, xo: ImmOrigin, po: MutOrigin
+    ho: ImmOrigin, so: ImmOrigin, to: ImmOrigin, xo: ImmOrigin, po: MutOrigin, co: MutOrigin
 ](
     hole_k: ImmPointer[UInt32, ho],
     scales_k: ImmPointer[Float32, so],
     parent16: ImmPointer[Float32, to],
     x: ImmPointer[BFloat16, xo],
     part: MutPointer[Float32, po],
-    n: Int32, kdim: Int32, ksg: Int32, m: Int32,
+    gemv_clocks_out: MutPointer[UInt64, co],
+    n: Int32, kdim: Int32, ksg: Int32, m: Int32, lin_id: Int32,
 ):
     var tid = Int(thread_idx.x)
     var lane = tid & 31
+    var track_clk = (Int(block_idx.x) == 0 and Int(block_idx.y) == 0 and tid == 0)
+    var clk0 = UInt64(0)
+    if track_clk:
+        clk0 = read_sm_clock64()
     var nn = Int(n)
     var kk = Int(kdim)
     var nw = nn // 8
@@ -341,32 +424,34 @@ def glint_gemv_km_m[
             for i in range(tid, kslice, GTB):
                 xs[unsafe_offset=col * KSL_MAX + i] = Float32(0)
     barrier()
-    if w >= nw:
-        return
-    var acc = SIMD[DType.float32, 64](0)
-    for cb in range(c0 // 64, (c0 + kslice) // 64):
-        var sb = cb * nn + 8 * w
-        var sc = SIMD[DType.float32, 8](0)
-        comptime for j in range(8):
-            sc[j] = scales_k[unsafe_offset=sb + j]
-        for cc in range(64):
-            var c = cb * 64 + cc
-            var word = hole_k[unsafe_offset=c * nw + w]
-            var xoff = c - c0
-            var xv = SIMD[DType.float32, BCOL](0)
-            comptime for col in range(BCOL):
-                xv[col] = xs[unsafe_offset=col * KSL_MAX + xoff]
+    if w < nw:
+        var acc = SIMD[DType.float32, BCOL * 8](0)
+        for cb in range(c0 // 64, (c0 + kslice) // 64):
+            var sb = cb * nn + 8 * w
+            var sc = SIMD[DType.float32, 8](0)
             comptime for j in range(8):
-                var ws = tabr[unsafe_offset=Int((word >> UInt32(4 * j)) & UInt32(15)) * 32 + lane] * sc[j]
+                sc[j] = scales_k[unsafe_offset=sb + j]
+            for cc in range(64):
+                var c = cb * 64 + cc
+                var word = hole_k[unsafe_offset=c * nw + w]
+                var xoff = c - c0
+                var xv = SIMD[DType.float32, BCOL](0)
                 comptime for col in range(BCOL):
-                    acc[col * 8 + j] += ws * xv[col]
-    var stride_col = Int(ksg) * nn
-    comptime for col in range(BCOL):
-        var gcol = col0 + col
-        if gcol < mm:
-            var ob = gcol * stride_col + s * nn + 8 * w
-            comptime for j in range(8):
-                part[unsafe_offset=ob + j] = acc[col * 8 + j]
+                    xv[col] = xs[unsafe_offset=col * KSL_MAX + xoff]
+                comptime for j in range(8):
+                    var ws = tabr[unsafe_offset=Int((word >> UInt32(4 * j)) & UInt32(15)) * 32 + lane] * sc[j]
+                    comptime for col in range(BCOL):
+                        acc[col * 8 + j] += ws * xv[col]
+        var stride_col = Int(ksg) * nn
+        comptime for col in range(BCOL):
+            var gcol = col0 + col
+            if gcol < mm:
+                var ob = gcol * stride_col + s * nn + 8 * w
+                comptime for j in range(8):
+                    part[unsafe_offset=ob + j] = acc[col * 8 + j]
+    if track_clk and col0 < MAX_K:
+        var clk1 = read_sm_clock64()
+        gemv_clocks_out[unsafe_offset=Int(lin_id) * MAX_K + col0] = (clk1 - clk0) if clk1 >= clk0 else UInt64(0)
 
 def gemv_km_combine_m[
     po: ImmOrigin, yo: MutOrigin
@@ -472,7 +557,7 @@ def record_draft0_misses_kernel[
                         hit = True
                         break
                 if not hit:
-                    var pos = Int(Atomic[DType.int32, scope="block"].fetch_add(sh_cnt, Int32(1)))
+                    var pos = Int(Atomic[Int32, scope="block"].fetch_add(sh_cnt, Int32(1)))
                     if pos < cap:
                         d0_miss_out[unsafe_offset=out_base + pos] = Int32(ch)
     barrier()
@@ -537,7 +622,7 @@ def scatter_dma_slab_to_arena_kernel[
             var best_f = 999
             var best_s = UInt32(0xFFFF_FFFF)
             for w in range(WAYS):
-                var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](
+                var word = Atomic[UInt64, scope="device"].load[ordering=Ordering.ACQUIRE](
                     slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
                 )
                 var st_bits = Int((word >> 30) & UInt64(3))
@@ -567,16 +652,16 @@ def scatter_dma_slab_to_arena_kernel[
                     var old_sq = UInt32((victim_word >> 32) & UInt64(0x0FFF_FFFF))
                     var use_sq = prestage_seq if prestage_seq > old_sq else old_sq
                     var nw = (UInt64(use_sq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
-                    _ = Atomic[DType.uint64, scope="device"].compare_exchange[
+                    _ = Atomic[UInt64, scope="device"].compare_exchange[
                         failure_ordering=Ordering.RELAXED,
                         success_ordering=Ordering.RELEASE,
                     ](slot_ctrl.unsafe_offset(cb + sidx * WAYS + already), victim_word, nw)
                 break
             if victim < 0:
-                _ = Atomic[DType.int32, scope="device"].fetch_add(pin_conflicts, Int32(1))
+                _ = Atomic[Int32, scope="device"].fetch_add(pin_conflicts, Int32(1))
                 break
             var fill_w = (UInt64(prestage_seq) << 32) | (UInt64(1) << 30) | UInt64(ch)
-            if Atomic[DType.uint64, scope="device"].compare_exchange[
+            if Atomic[UInt64, scope="device"].compare_exchange[
                 failure_ordering=Ordering.RELAXED,
                 success_ordering=Ordering.ACQUIRE_RELEASE,
             ](slot_ctrl.unsafe_offset(cb + sidx * WAYS + victim), victim_word, fill_w):
@@ -585,13 +670,13 @@ def scatter_dma_slab_to_arena_kernel[
                     for w in range(WAYS):
                         if w != victim:
                             var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
-                            var sw = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.RELAXED](c_ptr)
+                            var sw = Atomic[UInt64, scope="device"].load[ordering=Ordering.RELAXED](c_ptr)
                             var sst = Int((sw >> 30) & UInt64(3))
                             var sseq = UInt32((sw >> 32) & UInt64(0x0FFF_FFFF))
                             var sf = Int((sw >> 16) & UInt64(15))
                             if sst == 0 and sseq <= completed_seq and sf > 0:
                                 var aged = (sw & ~UInt64(0xF << 16)) | (UInt64(sf - 1) << 16)
-                                _ = Atomic[DType.uint64, scope="device"].compare_exchange[
+                                _ = Atomic[UInt64, scope="device"].compare_exchange[
                                     failure_ordering=Ordering.RELAXED,
                                     success_ordering=Ordering.RELAXED,
                                 ](c_ptr, sw, aged)
@@ -619,21 +704,23 @@ def scatter_dma_slab_to_arena_kernel[
         if tid == 0:
             fence[ordering=Ordering.RELEASE, scope="device"]()
             var ready_w = (UInt64(prestage_seq) << 32) | (UInt64(1) << 16) | UInt64(ch)
-            Atomic[DType.uint64, scope="device"].store[ordering=Ordering.RELEASE](
+            Atomic[UInt64, scope="device"].store[ordering=Ordering.RELEASE](
                 slot_ctrl.unsafe_offset(cb + sidx * WAYS + vic), ready_w
             )
 
 # Exact Costate-Weighted Interior Selector + W=8 Recency Bitset + Wait-Free 64-Bit CAS Pin + Compact Miss List Output.
 # Multi-chunk ceildiv(kk, SB) loop supports up to 24 * 1024 = 24,576 input channels in ascending order.
 # Launch: grid_dim=m, block_dim=SB (1024).
-# cyc_stats[0..6]:
+# G2_WARP_LEADER_GATE_SHMEM: lane == 0 reads %clock64, reduces per-CTA counters across 128 B __shared__ epilogue
+# with ZERO device global atomics into exclusive slot cta_sel_stats[(lin_id * MAX_K + col) * 8 + 0..7]:
 #   [0] = per_col_requested_bytes
-#   [1] = per_col_hbm_hit_bytes (pre-DMA hits; resolve_patched_slots adds patched hits)
+#   [1] = per_col_hbm_hit_bytes (pre-DMA hits)
 #   [2] = cycle_union_bytes
 #   [3] = pre_cycle_resident_union_bytes
 #   [4] = post_prestage_resident_union_bytes
-#   [5] = verify_miss_union_bytes (entering verify before batched DMA; equals KSE miss bytes when bypass_cache=1)
-#   [6] = post_dma_kse_miss_union_bytes (updated by resolve_patched_slots_kernel; nonzero only on true pin_conflicts)
+#   [5] = verify_miss_union_bytes
+#   [6] = active_sm_clock64_delta
+#   [7] = atms_pruned_branches (kk - nsel unselected channels skipped before payload fetch)
 def select_resolve_and_pin_m[
     xo: ImmOrigin, lo: ImmOrigin, no: ImmOrigin, wo: ImmOrigin, bo: ImmOrigin,
     co: MutOrigin, cho: MutOrigin, slo: MutOrigin, cno: MutOrigin, ufo: MutOrigin,
@@ -649,7 +736,7 @@ def select_resolve_and_pin_m[
     sel_slot: MutPointer[Int32, slo],
     sel_cnt: MutPointer[Int32, cno],
     union_flags: MutPointer[Int32, ufo],
-    cyc_stats: MutPointer[Int64, sto],
+    cta_sel_stats: MutPointer[Int64, sto],
     miss_list: MutPointer[Int32, mlo],
     miss_cnt: MutPointer[Int32, mco],
     kdim: Int32, max_k_in: Int32, row_bytes: Int32, lin_id: Int32,
@@ -662,6 +749,9 @@ def select_resolve_and_pin_m[
     var tid = Int(thread_idx.x)
     var lane = tid & 31
     var wid = tid >> 5
+    var clk0 = UInt64(0)
+    if lane == 0:
+        clk0 = read_sm_clock64()
     var kk = Int(kdim)
     var mk = Int(max_k_in)
     var nsel = Int(nsel_cols[unsafe_offset=col])
@@ -856,7 +946,7 @@ def select_resolve_and_pin_m[
 
         for w in range(WAYS):
             var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
-            var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+            var word = Atomic[UInt64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
             if ((word >> 30) & UInt64(3)) == UInt64(0) and Int(word & UInt64(0xFFFF)) == ch:
                 was_ready = True
                 var old_seq = UInt32((word >> 32) & UInt64(0x0FFF_FFFF))
@@ -867,14 +957,14 @@ def select_resolve_and_pin_m[
                     if nf < 15:
                         nf += 1
                     var desired = (UInt64(active_seq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
-                    var ok = Atomic[DType.uint64, scope="device"].compare_exchange[
+                    var ok = Atomic[UInt64, scope="device"].compare_exchange[
                         failure_ordering=Ordering.ACQUIRE,
                         success_ordering=Ordering.ACQUIRE_RELEASE,
                     ](c_ptr, word, desired)
                     if ok:
                         resolved = bbase + sidx * WAYS + w
                     else:
-                        var word2 = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                        var word2 = Atomic[UInt64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
                         if ((word2 >> 30) & UInt64(3)) == UInt64(0) and Int(word2 & UInt64(0xFFFF)) == ch:
                             var seq2 = UInt32((word2 >> 32) & UInt64(0x0FFF_FFFF))
                             if seq2 >= active_seq:
@@ -887,9 +977,9 @@ def select_resolve_and_pin_m[
 
         var uf_ptr = union_flags.unsafe_offset(u_base + ch)
         var my_stamp = Int32(stamp_hit if was_ready else stamp_miss)
-        var old_uf = Atomic[DType.int32, scope="device"].load[ordering=Ordering.RELAXED](uf_ptr)
+        var old_uf = Atomic[Int32, scope="device"].load[ordering=Ordering.RELAXED](uf_ptr)
         if Int(old_uf) < Int(union_stamp_base) + 1:
-            if Atomic[DType.int32, scope="device"].compare_exchange[
+            if Atomic[Int32, scope="device"].compare_exchange[
                 failure_ordering=Ordering.RELAXED,
                 success_ordering=Ordering.RELAXED,
             ](uf_ptr, old_uf, my_stamp):
@@ -901,32 +991,123 @@ def select_resolve_and_pin_m[
                 else:
                     local_miss_union_b += rb64
                     if Int(bypass_cache) == 0:
-                        var mpos = Int(Atomic[DType.int32, scope="device"].fetch_add(miss_cnt, Int32(1)))
+                        var mpos = Int(Atomic[Int32, scope="device"].fetch_add(miss_cnt, Int32(1)))
                         miss_list[unsafe_offset=mpos * 2] = lin_id
                         miss_list[unsafe_offset=mpos * 2 + 1] = Int32(ch)
 
-    var sh64 = stack_allocation[6, Int64, address_space=AddressSpace.SHARED]()
-    if tid < 6:
-        sh64[unsafe_offset=tid] = 0
+    # Exact 128 B __shared__ CTA epilogue across 32 warps (0 block atomics, 0 global atomics!)
+    var w_req = warp.sum(local_req_b)
+    var w_hit = warp.sum(local_col_hit_b)
+    var w_uni = warp.sum(local_union_b)
+    var w_pre = warp.sum(local_pre_res_b)
+    var w_pst = warp.sum(local_post_res_b)
+    var w_mis = warp.sum(local_miss_union_b)
+    var w_clk = UInt64(0)
+    if lane == 0:
+        var clk1 = read_sm_clock64()
+        w_clk = (clk1 - clk0) if clk1 >= clk0 else UInt64(0)
+
+    var s_epilogue = stack_allocation[16, UInt64, address_space=AddressSpace.SHARED]()
+    var cta_out_base = (Int(lin_id) * MAX_K + col) * 8
+
+    # Pass 1: w_req & w_hit across warps 0..15 then 16..31
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_req)
     barrier()
-    if local_req_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(0), local_req_b)
-    if local_col_hit_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(1), local_col_hit_b)
-    if local_union_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(2), local_union_b)
-    if local_pre_res_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(3), local_pre_res_b)
-    if local_post_res_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(4), local_post_res_b)
-    if local_miss_union_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(5), local_miss_union_b)
+    var h0_req = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
     barrier()
-    if tid < 6 and sh64[unsafe_offset=tid] > 0:
-        _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(tid), sh64[unsafe_offset=tid])
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_req)
+    barrier()
+    var tot_req = warp.sum(h0_req + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_hit)
+    barrier()
+    var h0_hit = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_hit)
+    barrier()
+    var tot_hit = warp.sum(h0_hit + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    # Pass 2: w_uni & w_pre
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_uni)
+    barrier()
+    var h0_uni = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_uni)
+    barrier()
+    var tot_uni = warp.sum(h0_uni + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_pre)
+    barrier()
+    var h0_pre = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_pre)
+    barrier()
+    var tot_pre = warp.sum(h0_pre + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    # Pass 3: w_pst, w_mis & max(w_clk)
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_pst)
+    barrier()
+    var h0_pst = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_pst)
+    barrier()
+    var tot_pst = warp.sum(h0_pst + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = UInt64(w_mis)
+    barrier()
+    var h0_mis = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = UInt64(w_mis)
+    barrier()
+    var tot_mis = warp.sum(h0_mis + (s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)))
+    barrier()
+
+    if lane == 0 and wid < 16:
+        s_epilogue[unsafe_offset=wid] = w_clk
+    barrier()
+    var c_half0 = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    barrier()
+    if lane == 0 and wid >= 16:
+        s_epilogue[unsafe_offset=wid - 16] = w_clk
+    barrier()
+    var c_half1 = s_epilogue[unsafe_offset=lane] if (wid == 0 and lane < 16) else UInt64(0)
+    var c_max = c_half0 if c_half0 >= c_half1 else c_half1
+    if wid == 0:
+        for i_c in range(1, 16):
+            var oc = warp.shuffle_down(c_max, UInt32(i_c))
+            if oc > c_max:
+                c_max = oc
+    if tid == 0:
+        var pruned = kk - nsel if kk > nsel else 0
+        cta_sel_stats[unsafe_offset=cta_out_base + 0] = Int64(tot_req)
+        cta_sel_stats[unsafe_offset=cta_out_base + 1] = Int64(tot_hit)
+        cta_sel_stats[unsafe_offset=cta_out_base + 2] = Int64(tot_uni)
+        cta_sel_stats[unsafe_offset=cta_out_base + 3] = Int64(tot_pre)
+        cta_sel_stats[unsafe_offset=cta_out_base + 4] = Int64(tot_pst)
+        cta_sel_stats[unsafe_offset=cta_out_base + 5] = Int64(tot_mis)
+        cta_sel_stats[unsafe_offset=cta_out_base + 6] = Int64(c_max)
+        cta_sel_stats[unsafe_offset=cta_out_base + 7] = Int64(pruned)
 
 # Patch sel_slot from -1 to >= 0 after batched Copy-Engine DMA + scatter_dma_slab_to_arena_kernel.
-# Any channel still missing (only active pin_conflicts) remains -1 for 16B apply_corr_kse fallback and is metered in cyc_stats[6].
+# Any channel still missing (only active pin_conflicts) remains -1 for 32B/warp apply_corr_hybrid_m fallback
+# and is written non-atomically via 128 B __shared__ epilogue to cta_patch_stats[(lin_id * MAX_K + col) * 4 + {0,1,2}].
 # Launch: grid_dim=m, block_dim=256.
 def resolve_patched_slots_kernel[
     cho: ImmOrigin, cno: ImmOrigin, co: MutOrigin, slo: MutOrigin, ufo: MutOrigin, sto: MutOrigin
@@ -936,13 +1117,18 @@ def resolve_patched_slots_kernel[
     slot_ctrl: MutPointer[UInt64, co],
     sel_slot: MutPointer[Int32, slo],
     union_flags: MutPointer[Int32, ufo],
-    cyc_stats: MutPointer[Int64, sto],
+    cta_patch_stats: MutPointer[Int64, sto],
     max_k_in: Int32, row_bytes: Int32, lin_id: Int32,
     n_sets: Int32, ctrl_base: Int32, bucket_slot_base: Int32,
     active_seq: UInt32, union_stamp_base: Int32,
 ):
     var col = Int(block_idx.x)
     var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var wid = tid >> 5
+    var clk0 = UInt64(0)
+    if lane == 0:
+        clk0 = read_sm_clock64()
     var mk = Int(max_k_in)
     var nsel = Int(sel_cnt[unsafe_offset=col])
     var col_base = col * mk
@@ -964,7 +1150,7 @@ def resolve_patched_slots_kernel[
             var resolved = -1
             for w in range(WAYS):
                 var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
-                var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                var word = Atomic[UInt64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
                 if ((word >> 30) & UInt64(3)) == UInt64(0) and Int(word & UInt64(0xFFFF)) == ch:
                     var w_seq = UInt32((word >> 32) & UInt64(0x0FFF_FFFF))
                     if w_seq >= active_seq:
@@ -972,13 +1158,13 @@ def resolve_patched_slots_kernel[
                     else:
                         var nf = Int((word >> 16) & UInt64(15))
                         var desired = (UInt64(active_seq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
-                        if Atomic[DType.uint64, scope="device"].compare_exchange[
+                        if Atomic[UInt64, scope="device"].compare_exchange[
                             failure_ordering=Ordering.ACQUIRE,
                             success_ordering=Ordering.ACQUIRE_RELEASE,
                         ](c_ptr, word, desired):
                             resolved = bbase + sidx * WAYS + w
                         else:
-                            var word2 = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                            var word2 = Atomic[UInt64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
                             if ((word2 >> 30) & UInt64(3)) == UInt64(0) and Int(word2 & UInt64(0xFFFF)) == ch:
                                 if UInt32((word2 >> 32) & UInt64(0x0FFF_FFFF)) >= active_seq:
                                     resolved = bbase + sidx * WAYS + w
@@ -989,26 +1175,47 @@ def resolve_patched_slots_kernel[
             else:
                 var uf_ptr = union_flags.unsafe_offset(u_base + ch)
                 var exp_miss = stamp_miss
-                if Atomic[DType.int32, scope="device"].compare_exchange[
+                if Atomic[Int32, scope="device"].compare_exchange[
                     failure_ordering=Ordering.RELAXED,
                     success_ordering=Ordering.RELAXED,
                 ](uf_ptr, exp_miss, stamp_kse):
                     kse_union_b += rb64
 
-    var sh2 = stack_allocation[2, Int64, address_space=AddressSpace.SHARED]()
-    if tid < 2:
-        sh2[unsafe_offset=tid] = 0
+    var w_pat = warp.sum(patched_col_b)
+    var w_kse = warp.sum(kse_union_b)
+    var w_clk = UInt64(0)
+    if lane == 0:
+        var clk1 = read_sm_clock64()
+        w_clk = (clk1 - clk0) if clk1 >= clk0 else UInt64(0)
+    var s_epilogue = stack_allocation[16, UInt64, address_space=AddressSpace.SHARED]()
+    if lane == 0 and wid < 8:
+        s_epilogue[unsafe_offset=wid * 2 + 0] = UInt64(w_pat)
+        s_epilogue[unsafe_offset=wid * 2 + 1] = UInt64(w_kse)
     barrier()
-    if patched_col_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh2.unsafe_offset(0), patched_col_b)
-    if kse_union_b > 0:
-        _ = Atomic[DType.int64, scope="block"].fetch_add(sh2.unsafe_offset(1), kse_union_b)
+    var tot_pat = UInt64(0)
+    var tot_kse = UInt64(0)
+    if wid == 0:
+        var a = s_epilogue[unsafe_offset=lane * 2 + 0] if lane < 8 else UInt64(0)
+        var b = s_epilogue[unsafe_offset=lane * 2 + 1] if lane < 8 else UInt64(0)
+        tot_pat = warp.sum(a)
+        tot_kse = warp.sum(b)
     barrier()
+    if lane == 0 and wid < 8:
+        s_epilogue[unsafe_offset=wid] = w_clk
+    barrier()
+    var max_clk = UInt64(0)
+    if wid == 0:
+        var c = s_epilogue[unsafe_offset=lane] if lane < 8 else UInt64(0)
+        for off in range(1, 8):
+            var oc = warp.shuffle_down(c, UInt32(off))
+            if oc > c:
+                c = oc
+        max_clk = c
     if tid == 0:
-        if sh2[unsafe_offset=0] > 0:
-            _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(1), sh2[unsafe_offset=0])
-        if sh2[unsafe_offset=1] > 0:
-            _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(6), sh2[unsafe_offset=1])
+        var pbase = (Int(lin_id) * MAX_K + col) * 4
+        cta_patch_stats[unsafe_offset=pbase + 0] = Int64(tot_pat)
+        cta_patch_stats[unsafe_offset=pbase + 1] = Int64(tot_kse)
+        cta_patch_stats[unsafe_offset=pbase + 2] = Int64(max_clk)
 
 # Deterministic Post-Selection W=8 Ring-Buffer Plane Update. Launch: grid_dim=min(m, 8), block_dim=256.
 def update_w8_bitset_m[
@@ -1034,20 +1241,21 @@ def update_w8_bitset_m[
         var bw_ptr = w8_bitset.unsafe_offset(plane_base + (ch >> 6))
         var bmask = UInt64(1) << UInt64(ch & 63)
         for _ in range(128):
-            var cur_bw = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.RELAXED](bw_ptr)
+            var cur_bw = Atomic[UInt64, scope="device"].load[ordering=Ordering.RELAXED](bw_ptr)
             if (cur_bw & bmask) != UInt64(0):
                 break
-            if Atomic[DType.uint64, scope="device"].compare_exchange[
+            if Atomic[UInt64, scope="device"].compare_exchange[
                 failure_ordering=Ordering.RELAXED,
                 success_ordering=Ordering.RELAXED,
             ](bw_ptr, cur_bw, cur_bw | bmask):
                 break
 
-# Wait-free Hybrid Consumer Kernel (CACHE_BIT_EXACT 0.0-ULP invariant).
-# Launch: grid_dim=(ceildiv(n, 128), KS, m), block_dim=128.
+# Wait-free Hybrid Consumer Kernel (CACHE_BIT_EXACT 0.0-ULP invariant) widened to 32 B/warp (1.000x 32 B GDDR6 sector coalescing):
+# Each thread processes 1 packed byte = 2 consecutive output rows (r0, r1), so each 32-lane warp reads 32 contiguous bytes
+# (1 full 32 B GDDR6 sector instead of 16 B/warp). Launch: grid_dim=(ceildiv(n, 256), KS, m), block_dim=128.
 def apply_corr_hybrid_m[
     sro: ImmOrigin, xo: ImmOrigin, cho: ImmOrigin, slo: ImmOrigin, cno: ImmOrigin,
-    bo: ImmOrigin, ho: ImmOrigin, po: MutOrigin
+    bo: ImmOrigin, ho: ImmOrigin, po: MutOrigin, co: MutOrigin
 ](
     s_row: ImmPointer[Float32, sro],
     x: ImmPointer[BFloat16, xo],
@@ -1057,12 +1265,19 @@ def apply_corr_hybrid_m[
     bucket_u8: ImmPointer[UInt8, bo],
     plug_host: ImmPointer[UInt8, ho],
     part: MutPointer[Float32, po],
-    n: Int32, kdim: Int32, max_k_in: Int32,
+    cta_patch_stats: MutPointer[Int64, co],
+    n: Int32, kdim: Int32, max_k_in: Int32, lin_id: Int32,
 ):
     var tid = Int(thread_idx.x)
-    var r = Int(block_idx.x) * 128 + tid
+    var g_byte = Int(block_idx.x) * 128 + tid
+    var r0 = g_byte * 2
+    var r1 = r0 + 1
     var s = Int(block_idx.y)
     var col = Int(block_idx.z)
+    var track_clk = (Int(block_idx.x) == 0 and s == 0 and tid == 0)
+    var clk0 = UInt64(0)
+    if track_clk:
+        clk0 = read_sm_clock64()
     var nn = Int(n)
     var kk = Int(kdim)
     var half = nn // 2
@@ -1072,42 +1287,47 @@ def apply_corr_hybrid_m[
     var hi = lo + chunk
     if hi > cn:
         hi = cn
-    var sh = stack_allocation[64, UInt8, address_space=AddressSpace.SHARED]()
-    var sr = s_row[unsafe_offset=r] if r < nn else Float32(0)
-    var acc = Float32(0)
+    var sr0 = s_row[unsafe_offset=r0] if g_byte < half else Float32(0)
+    var sr1 = s_row[unsafe_offset=r1] if g_byte < half else Float32(0)
+    var acc0 = Float32(0)
+    var acc1 = Float32(0)
     var col_sel_base = col * Int(max_k_in)
     var x_base = col * kk
-    var r_byte = r >> 1
-    var r_shift = UInt8(4 * (r & 1))
 
     for i in range(lo, hi):
         var c = Int(sel_ch[unsafe_offset=col_sel_base + i])
         var slot = Int(sel_slot[unsafe_offset=col_sel_base + i])
         var xv = x[unsafe_offset=x_base + c].cast[DType.float32]()
         if slot >= 0:
-            if r < nn:
-                var pb = bucket_u8[unsafe_offset=slot * half + r_byte]
-                var u = Int((pb >> r_shift) & UInt8(15))
-                acc += (Float32(u - 8) * sr) * xv
+            if g_byte < half:
+                var pb = bucket_u8[unsafe_offset=slot * half + g_byte]
+                var u0 = Int(pb & UInt8(15))
+                var u1 = Int((pb >> UInt8(4)) & UInt8(15))
+                acc0 += (Float32(u0 - 8) * sr0) * xv
+                acc1 += (Float32(u1 - 8) * sr1) * xv
         elif slot <= -2:
             var st_slot = -slot - 2
-            if r < nn:
-                var pb = plug_host[unsafe_offset=st_slot * half + r_byte]
-                var u = Int((pb >> r_shift) & UInt8(15))
-                acc += (Float32(u - 8) * sr) * xv
+            if g_byte < half:
+                var pb = plug_host[unsafe_offset=st_slot * half + g_byte]
+                var u0 = Int(pb & UInt8(15))
+                var u1 = Int((pb >> UInt8(4)) & UInt8(15))
+                acc0 += (Float32(u0 - 8) * sr0) * xv
+                acc1 += (Float32(u1 - 8) * sr1) * xv
         else:
-            if (tid & 31) == 0 and r < nn:
-                var v16 = plug_host.unsafe_offset(c * half + r_byte).unsafe_load[width=16, alignment=16]()
-                sh.unsafe_offset(tid >> 1).unsafe_store[alignment=16](v16)
-            barrier()
-            if r < nn:
-                var pb = sh[unsafe_offset=tid >> 1]
-                var u = Int((pb >> r_shift) & UInt8(15))
-                acc += (Float32(u - 8) * sr) * xv
-            barrier()
+            if g_byte < half:
+                var pb = plug_host[unsafe_offset=c * half + g_byte]
+                var u0 = Int(pb & UInt8(15))
+                var u1 = Int((pb >> UInt8(4)) & UInt8(15))
+                acc0 += (Float32(u0 - 8) * sr0) * xv
+                acc1 += (Float32(u1 - 8) * sr1) * xv
 
-    if r < nn:
-        part[unsafe_offset=(col * KS + s) * nn + r] = acc
+    if g_byte < half:
+        var pbase = (col * KS + s) * nn
+        part[unsafe_offset=pbase + r0] = acc0
+        part[unsafe_offset=pbase + r1] = acc1
+    if track_clk:
+        var clk1 = read_sm_clock64()
+        cta_patch_stats[unsafe_offset=(Int(lin_id) * MAX_K + col) * 4 + 3] = Int64((clk1 - clk0) if clk1 >= clk0 else UInt64(0))
 
 def combine_corr_m[
     po: ImmOrigin, yo: MutOrigin
@@ -1530,6 +1750,8 @@ def main() raises:
     var v_chunk_cfg = parse_uint(getenv("GLINT_V_CHUNK", String(V_CHUNK_DEFAULT)), "GLINT_V_CHUNK")
     var n_prompts = parse_uint(getenv("GLINT_N_PROMPTS", "12"), "GLINT_N_PROMPTS")
     var gen_steps = parse_uint(getenv("GLINT_GEN_STEPS", "32"), "GLINT_GEN_STEPS")
+    var draft_k_cli = -1
+    var prefill_k_cli = -1
     var steps_override = -1
     var tok_stride_override = -1
 
@@ -1599,6 +1821,12 @@ def main() raises:
         elif a == "--gen-steps" and ai + 1 < len(args):
             ai += 1
             gen_steps = parse_uint(String(args[ai]), "--gen-steps")
+        elif a == "--draft-k" and ai + 1 < len(args):
+            ai += 1
+            draft_k_cli = parse_uint(String(args[ai]), "--draft-k")
+        elif a == "--prefill-k" and ai + 1 < len(args):
+            ai += 1
+            prefill_k_cli = parse_uint(String(args[ai]), "--prefill-k")
         elif a == "--steps" and ai + 1 < len(args):
             ai += 1
             steps_override = parse_uint(String(args[ai]), "--steps")
@@ -1622,6 +1850,39 @@ def main() raises:
         raise Error("regime must be 1 or 2")
     if policy != "s78" and policy != "static":
         raise Error("GLINT_POLICY / --policy must be 's78' or 'static'")
+
+    if pin_dir != "":
+        validate_glint_io_path(pin_dir, "--pin-dir")
+    if model_dir != "":
+        validate_glint_io_path(model_dir, "--model-dir")
+    if art_dir != "":
+        validate_glint_io_path(art_dir, "--art-dir")
+    validate_glint_io_path(cal_path, "--calib-tsv")
+    validate_glint_io_path(pin_v2_path, "--pin-v2")
+    if eval_tokens_path != "":
+        validate_glint_io_path(eval_tokens_path, "--eval-tokens")
+    if frcp != "":
+        validate_glint_io_path(frcp, "--force-file")
+    if jsonl_path != "":
+        validate_glint_io_path(jsonl_path, "--jsonl")
+
+    var draft_k = draft_k_cli if draft_k_cli >= 0 else parse_uint(getenv("GLINT_DRAFT_K", "16"), "GLINT_DRAFT_K")
+    var stop_m100 = parse_uint(getenv("GLINT_STOP_M100", "50"), "GLINT_STOP_M100")
+    var s78_m100 = parse_uint(getenv("GLINT_S78_M100", "150"), "GLINT_S78_M100")
+    var prefill_k = prefill_k_cli if prefill_k_cli >= 0 else parse_uint(getenv("GLINT_PREFILL_K", "8"), "GLINT_PREFILL_K")
+    var roll_off = parse_uint(getenv("GLINT_ROLL_OFFSET", "0"), "GLINT_ROLL_OFFSET")
+    var bypass_env = 1 if getenv("GLINT_BYPASS_CACHE", "0") == "1" else 0
+    var idle_vram_mib = parse_uint(getenv("GLINT_IDLE_VRAM_MIB", "0"), "GLINT_IDLE_VRAM_MIB")
+    var peak_vram_env = parse_uint(getenv("GLINT_PEAK_VRAM_MIB", "0"), "GLINT_PEAK_VRAM_MIB")
+
+    if gen_steps < 1:
+        raise Error("GLINT_GEN_STEPS / --gen-steps must be >= 1, got " + String(gen_steps))
+    if n_prompts < 1:
+        raise Error("GLINT_N_PROMPTS / --n-prompts must be >= 1, got " + String(n_prompts))
+    if prefill_k < 1 or prefill_k > MAX_K:
+        raise Error("GLINT-I5 fail-closed: prefill_k (" + String(prefill_k) + ") must satisfy 1 <= prefill_k <= MAX_K (" + String(MAX_K) + ")")
+    if draft_k < 1 or draft_k + 1 > MAX_K:
+        raise Error("GLINT-I5 fail-closed: draft_k + 1 (" + String(draft_k + 1) + ") must satisfy 2 <= draft_k + 1 <= MAX_K (" + String(MAX_K) + ")")
 
     if inject_bang_bang:
         print("TESTING BANG_BANG_REJECTION negative control on check_interior_share...")
@@ -1664,9 +1925,16 @@ def main() raises:
     var k_cap_l = List[Int]()
     validate_and_load_flight_calibration(cal_path, cfg, s_floor_l, s_ref_l, s_cap_l, k_floor_l, k_ref_l, k_cap_l)
 
+    var max_prompt_plus_gen = 64 + gen_steps
+    if split.ctx_len < max_prompt_plus_gen:
+        raise Error("GLINT-I5 fail-closed: ctx_len (" + String(split.ctx_len) + ") < required prompt+gen (" + String(max_prompt_plus_gen) + ")")
+    var ref_ctx_len = max_prompt_plus_gen if max_prompt_plus_gen > REF_CTX_MIN else REF_CTX_MIN
+    if ref_ctx_len > split.ctx_len:
+        raise Error("GLINT-I5 fail-closed: ref_ctx_len (" + String(ref_ctx_len) + ") > ctx_len (" + String(split.ctx_len) + ")")
+
     var arena = ArenaGeom(cfg, split.pool_mib)
     var layout = LayerPackLayout(cfg)
-    var attrib_total_b = compute_attributable_vram_bytes(cfg, split, arena, layout, MAX_K, KS, REF_CTX)
+    var attrib_total_b = compute_attributable_vram_bytes(cfg, split, arena, layout, MAX_K, KS, ref_ctx_len)
     var attrib_vram_mib = Float64(attrib_total_b) / (1024.0 * 1024.0)
     if arena.pool_total_mib > split.vram_cap_mib or attrib_vram_mib > split.vram_cap_mib:
         print(
@@ -1685,15 +1953,6 @@ def main() raises:
         steps = parse_uint(pos_non_flag[3], "steps")
         if roll and steps < n_prompts * (63 + gen_steps):
             steps = n_prompts * (63 + gen_steps)
-
-    var draft_k = parse_uint(getenv("GLINT_DRAFT_K", "16"), "GLINT_DRAFT_K")
-    var stop_m100 = parse_uint(getenv("GLINT_STOP_M100", "50"), "GLINT_STOP_M100")
-    var s78_m100 = parse_uint(getenv("GLINT_S78_M100", "150"), "GLINT_S78_M100")
-    var prefill_k = parse_uint(getenv("GLINT_PREFILL_K", "8"), "GLINT_PREFILL_K")
-    var roll_off = parse_uint(getenv("GLINT_ROLL_OFFSET", "0"), "GLINT_ROLL_OFFSET")
-    var bypass_env = 1 if getenv("GLINT_BYPASS_CACHE", "0") == "1" else 0
-    var idle_vram_mib = parse_uint(getenv("GLINT_IDLE_VRAM_MIB", "0"), "GLINT_IDLE_VRAM_MIB")
-    var peak_vram_env = parse_uint(getenv("GLINT_PEAK_VRAM_MIB", "0"), "GLINT_PEAK_VRAM_MIB")
 
     var frc = List[Int]()
     if frcp != "":
@@ -2050,10 +2309,22 @@ def main() raises:
     var sel_slot_dev = ctx.enqueue_create_buffer[DType.int32](MAX_K * cfg.max_k_in)
     var sel_cnt_dev = ctx.enqueue_create_buffer[DType.int32](MAX_K)
     var union_flags_dev = ctx.enqueue_create_buffer[DType.int32](cfg.n_layers * 4 * cfg.max_k_in)
+    var n_lins_total = cfg.n_layers * 4
     var pin_conflicts_host = ctx.enqueue_create_host_buffer[DType.int32](4)
     var pin_conflicts_dev = DeviceBuffer[DType.int32](ctx, pin_conflicts_host.unsafe_ptr(), 4, owning=False)
-    var cyc_stats_host = ctx.enqueue_create_host_buffer[DType.int64](8)
-    var cyc_stats_dev = DeviceBuffer[DType.int64](ctx, cyc_stats_host.unsafe_ptr(), 8, owning=False)
+    var cta_sel_stats_len = n_lins_total * MAX_K * 8
+    var cta_patch_stats_len = n_lins_total * MAX_K * 4
+    var gemv_clocks_len = n_lins_total * MAX_K
+    var cta_sel_stats_host = ctx.enqueue_create_host_buffer[DType.int64](cta_sel_stats_len)
+    var cta_sel_stats_dev = DeviceBuffer[DType.int64](ctx, cta_sel_stats_host.unsafe_ptr(), cta_sel_stats_len, owning=False)
+    var cta_sel_stats_u64_dev = DeviceBuffer[DType.uint64](ctx, cta_sel_stats_host.unsafe_ptr().unsafe_bitcast[UInt64](), cta_sel_stats_len, owning=False)
+    var cta_patch_stats_host = ctx.enqueue_create_host_buffer[DType.int64](cta_patch_stats_len)
+    var cta_patch_stats_dev = DeviceBuffer[DType.int64](ctx, cta_patch_stats_host.unsafe_ptr(), cta_patch_stats_len, owning=False)
+    var cta_patch_stats_u64_dev = DeviceBuffer[DType.uint64](ctx, cta_patch_stats_host.unsafe_ptr().unsafe_bitcast[UInt64](), cta_patch_stats_len, owning=False)
+    var gemv_clocks_host = ctx.enqueue_create_host_buffer[DType.uint64](gemv_clocks_len)
+    var gemv_clocks_dev = DeviceBuffer[DType.uint64](ctx, gemv_clocks_host.unsafe_ptr(), gemv_clocks_len, owning=False)
+    var m4_wire_host = ctx.enqueue_create_host_buffer[DType.uint64](8)
+    var m4_wire_dev = DeviceBuffer[DType.uint8](ctx, m4_wire_host.unsafe_ptr().unsafe_bitcast[UInt8](), 64, owning=False)
 
     var nsel_cols_host = ctx.enqueue_create_host_buffer[DType.int32](cfg.n_layers * 4 * MAX_K)
     var w8pref_cols_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
@@ -2102,7 +2373,7 @@ def main() raises:
         kv_k.append(DeviceBuffer[DType.float32](ctx, kvk.unsafe_ptr().unsafe_offset(l * kv_stride_l), kv_stride_l, owning=False))
         kv_v.append(DeviceBuffer[DType.float32](ctx, kvv.unsafe_ptr().unsafe_offset(l * kv_stride_l), kv_stride_l, owning=False))
 
-    var ref_stride_l = REF_CTX * cfg.nkv * cfg.hd
+    var ref_stride_l = ref_ctx_len * cfg.nkv * cfg.hd
     var ref_kvk = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * ref_stride_l)
     var ref_kvv = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * ref_stride_l)
     var ref_kv_k = List[DeviceBuffer[DType.float32]]()
@@ -2137,7 +2408,7 @@ def main() raises:
     var k_attc_m = ctx.compile_function[attention_split_combine_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_res_m = ctx.compile_function[residual_add_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_swi_m = ctx.compile_function[swiglu_m[ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
-    var k_gkm_m = ctx.compile_function[glint_gemv_km_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_gkm_m = ctx.compile_function[glint_gemv_km_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_gkc_m = ctx.compile_function[gemv_km_combine_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_gkmu4 = ctx.compile_function[glint_gemv_km_u[4, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_gkc1 = ctx.compile_function[gemv_km_combine[ImmUntrackedOrigin, MutUntrackedOrigin]]()
@@ -2147,12 +2418,13 @@ def main() raises:
     var k_sel_pin = ctx.compile_function[select_resolve_and_pin_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_patch_slots = ctx.compile_function[resolve_patched_slots_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_upd_w8 = ctx.compile_function[update_w8_bitset_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
-    var k_corr_hyb = ctx.compile_function[apply_corr_hybrid_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_corr_hyb = ctx.compile_function[apply_corr_hybrid_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_comb_m = ctx.compile_function[combine_corr_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_kv_vel = ctx.compile_function[kv_velocity_reduce_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_lg_m = ctx.compile_function[logits_warp_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
     var k_ce_m = ctx.compile_function[ce_argmax_block_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
     var k_mrg_m = ctx.compile_function[margin_block_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_seal_m4 = ctx.compile_function[seal_m4_ledger_gpu_kernel[MutUntrackedOrigin]]()
 
     # Helper: reset CacheArena, bitset, union_flags
     def reset_arena() raises {
@@ -2282,20 +2554,21 @@ def main() raises:
                     queue_vc(vc + 2, fold_h2d_acc)
 
     # Helper: batched pre-verify Copy-Engine DMA + slot patching for missing cycle-union channels of linear i_lin
+    # Zero wall-clock perf_counter_ns() calls inside hot layer loop (GLINT-I1 / S97-S99); tracks exact DMA descriptors & 64B host cache lines.
     def batch_dma_and_patch(
         i_lin: Int, m_cols: Int, cyc_seq_base: UInt32, a_seq: UInt32, u_stamp: Int32,
-        mut dma_bytes_acc: Int64, mut dma_wall_ns_acc: Int,
+        mut dma_bytes_acc: Int64, mut dma_descs_acc: Int, mut dma_lines64_acc: Int64,
     ) raises {
         imm cfg, imm arena, imm ctx, imm ks, imm miss_cnt_host, imm miss_cnt_dev,
         imm miss_list_host, imm miss_list_dev, imm plugk_host, imm dma_stage_host,
         imm dma_stage_dev, imm dma_stage_u32, imm dma_desc_host, imm dma_desc_dev,
         imm ev_dma_done, imm k_scatter_dma, imm slot_ctrl_dev, imm arena_small_u32,
         imm arena_med_u32, imm arena_large_u32, imm pin_conflicts_dev, imm k_patch_slots,
-        imm sel_ch_dev, imm sel_cnt_dev, imm sel_slot_dev, imm union_flags_dev, imm cyc_stats_dev,
+        imm sel_ch_dev, imm sel_cnt_dev, imm sel_slot_dev, imm union_flags_dev, imm cta_patch_stats_dev,
     }:
-        var t_p0 = perf_counter_ns()
         var cls = i_lin & 3
         var rb = cfg.row_b[cls]
+        var lines_per_row = Int64(ceildiv(rb, 64))
         var ns = arena.sets_large if cls == 2 else arena.sets_small_med
         var cb = arena.ctrl_base(i_lin)
         var bbase = arena.bucket_slot_base(i_lin)
@@ -2307,7 +2580,6 @@ def main() raises:
         ctx.synchronize()
         var nm = Int(miss_cnt_host[0])
         if nm <= 0:
-            dma_wall_ns_acc += Int(perf_counter_ns() - t_p0)
             return
 
         if nm > cfg.max_k_in:
@@ -2354,16 +2626,17 @@ def main() raises:
                 )
                 ks.synchronize()
                 dma_bytes_acc += Int64(slab_used)
+                dma_descs_acc += desc_cnt
+                dma_lines64_acc += Int64(desc_cnt) * lines_per_row
 
         ks.enqueue_function(
             k_patch_slots, sel_ch_dev, sel_cnt_dev, slot_ctrl_dev, sel_slot_dev,
-            union_flags_dev, cyc_stats_dev,
+            union_flags_dev, cta_patch_stats_dev,
             Int32(cfg.max_k_in), Int32(rb), Int32(i_lin),
             Int32(ns), Int32(cb), Int32(bbase),
             a_seq, u_stamp,
             grid_dim=m_cols, block_dim=256,
         )
-        dma_wall_ns_acc += Int(perf_counter_ns() - t_p0)
 
     # Helper: run one full forward pass of all n_layers (draft/prefill/verify/refkv)
     def run_all_layers(
@@ -2379,7 +2652,8 @@ def main() raises:
         u_stamp: Int32,
         mut fold_h2d_acc: Int64,
         mut plug_dma_acc: Int64,
-        mut plug_dma_ns_acc: Int,
+        mut plug_dma_descs_acc: Int,
+        mut plug_dma_lines64_acc: Int64,
     ) raises {
         imm split, imm cfg, imm arena, imm ctx, imm ks, imm ev_fold_ready, imm ev_fold_consumed,
         imm res_innorm_v, imm res_postnorm_v, imm fold_ring_views, imm ref_kv_k, imm ref_kv_v,
@@ -2390,13 +2664,20 @@ def main() raises:
         imm policy, imm k_floor_l, imm k_ref_l, imm k_d0_miss, imm xin_c, imm slot_ctrl_dev,
         imm d0_miss_dev, imm d0_cnt_dev, imm d0_cap, imm k_gkmu4, imm t0b, imm part_g, imm k_gkc1,
         imm yout_c, imm k_gkm_m, imm parent_b, imm k_gkc_m, imm nsel_cols_host,
-        imm k_init_i32, imm miss_cnt_dev, imm k_sel_pin, imm w8pref_cols_dev, imm w8_bitset_dev,
-        imm sel_ch_dev, imm sel_slot_dev, imm sel_cnt_dev, imm union_flags_dev, imm cyc_stats_dev,
+        imm k_init_u64, imm k_init_i32, imm miss_cnt_dev, imm k_sel_pin, imm w8pref_cols_dev, imm w8_bitset_dev,
+        imm sel_ch_dev, imm sel_slot_dev, imm sel_cnt_dev, imm union_flags_dev,
+        imm cta_sel_stats_dev, imm cta_sel_stats_u64_dev, imm cta_sel_stats_len,
+        imm cta_patch_stats_dev, imm cta_patch_stats_u64_dev, imm cta_patch_stats_len,
+        imm gemv_clocks_dev, imm gemv_clocks_len,
         imm miss_list_dev, imm k_upd_w8, imm plugk_host, imm sel_cnt_host, imm sel_ch_host,
         imm sel_slot_host, imm kse_stage_hb, imm kse_stage_dev, imm kse_stage_bytes, imm k_corr_hyb,
         imm bucket_u8_by_cls, imm plug_host_u8_v, imm part_buf, imm k_comb_m,
         mut prefetch_fold_layer, imm batch_dma_and_patch,
     }:
+        if not is_draft:
+            ks.enqueue_function(k_init_u64, cta_sel_stats_u64_dev, UInt64(0), Int32(cta_sel_stats_len), grid_dim=ceildiv(cta_sel_stats_len, 256), block_dim=256)
+            ks.enqueue_function(k_init_u64, cta_patch_stats_u64_dev, UInt64(0), Int32(cta_patch_stats_len), grid_dim=ceildiv(cta_patch_stats_len, 256), block_dim=256)
+            ks.enqueue_function(k_init_u64, gemv_clocks_dev, UInt64(0), Int32(gemv_clocks_len), grid_dim=ceildiv(gemv_clocks_len, 256), block_dim=256)
         var ntiles = ceildiv(m_cols, BCOL)
         if split.regime == 2:
             var pre_r = split.fold_ring_slots if split.fold_ring_slots < cfg.n_layers else cfg.n_layers
@@ -2470,7 +2751,7 @@ def main() raises:
                     ks.enqueue_function(k_gkmu4, hk_v, sk_bv, t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(ksg), grid_dim=(ceildiv(n // 8, GTB), ksg), block_dim=GTB)
                     ks.enqueue_function(k_gkc1, part_g, yout_c[c], Int32(n), Int32(ksg), grid_dim=ceildiv(n, 128), block_dim=128)
                 else:
-                    ks.enqueue_function(k_gkm_m, hk_v, sk_bv, parent_b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(ksg), Int32(m_cols), grid_dim=(ceildiv(n // 8, GTB), ksg, ntiles), block_dim=GTB)
+                    ks.enqueue_function(k_gkm_m, hk_v, sk_bv, parent_b, xin_c[c], part_g, gemv_clocks_dev, Int32(n), Int32(kd), Int32(ksg), Int32(m_cols), Int32(i_lin), grid_dim=(ceildiv(n // 8, GTB), ksg, ntiles), block_dim=GTB)
                     ks.enqueue_function(k_gkc_m, part_g, yout_c[c], Int32(n), Int32(ksg), grid_dim=(ceildiv(n, 128), m_cols), block_dim=128)
 
                 if use_plug:
@@ -2485,7 +2766,7 @@ def main() raises:
                     ks.enqueue_function(
                         k_sel_pin, xin_c[c], cl_bv, nsel_v, w8pref_cols_dev,
                         w8_bitset_dev, slot_ctrl_dev, sel_ch_dev, sel_slot_dev, sel_cnt_dev,
-                        union_flags_dev, cyc_stats_dev, miss_list_dev, miss_cnt_dev,
+                        union_flags_dev, cta_sel_stats_dev, miss_list_dev, miss_cnt_dev,
                         Int32(kd), Int32(cfg.max_k_in), Int32(cfg.row_b[c]), Int32(i_lin),
                         Int32(ns), Int32(cb), Int32(bbase),
                         Int32(lwoff), Int32(arena.bitset_words_per_plane),
@@ -2502,7 +2783,7 @@ def main() raises:
                             grid_dim=w8_m, block_dim=256,
                         )
                     if bypass_cache == 0:
-                        batch_dma_and_patch(i_lin, m_cols, cyc_seq_base, a_seq, u_stamp, plug_dma_acc, plug_dma_ns_acc)
+                        batch_dma_and_patch(i_lin, m_cols, cyc_seq_base, a_seq, u_stamp, plug_dma_acc, plug_dma_descs_acc, plug_dma_lines64_acc)
 
                     if not plugk_host[i_lin].is_pinned:
                         # Staged fallback for any remaining slot == -1 (e.g. bypass_cache=1 or pin_conflicts) when plugk_host is non-pinned
@@ -2550,9 +2831,9 @@ def main() raises:
 
                     ks.enqueue_function(
                         k_corr_hyb, sr_bv, xin_c[c], sel_ch_dev, sel_slot_dev, sel_cnt_dev,
-                        bucket_u8_by_cls[c], plug_host_u8_v[i_lin], part_buf,
-                        Int32(n), Int32(kd), Int32(cfg.max_k_in),
-                        grid_dim=(ceildiv(n, 128), KS, m_cols), block_dim=128,
+                        bucket_u8_by_cls[c], plug_host_u8_v[i_lin], part_buf, cta_patch_stats_dev,
+                        Int32(n), Int32(kd), Int32(cfg.max_k_in), Int32(i_lin),
+                        grid_dim=(ceildiv(n, 256), KS, m_cols), block_dim=128,
                     )
                     ks.enqueue_function(k_comb_m, part_buf, yout_c[c], Int32(n), grid_dim=(ceildiv(n, 128), m_cols), block_dim=128)
             ks.enqueue_function(k_res_m, down, x, Int32(cfg.h_dim), Int32(m_cols), grid_dim=ceildiv(m_cols * cfg.h_dim, 256), block_dim=256)
@@ -2562,6 +2843,203 @@ def main() raises:
                 var next_lr = lr + split.fold_ring_slots
                 if next_lr < cfg.n_layers:
                     prefetch_fold_layer(next_lr, fold_h2d_acc)
+
+    # Helper: GPU-seal 64-byte CausalBitLedgerRecord64 via 128B __shared__ epilogue + Castagnoli CRC32C & verify SIMD64 wire parse
+    def seal_and_parse_m4(
+        m4_1: UInt64,
+        m4_2: UInt64,
+        m4_3: UInt64,
+        m4_4: UInt64,
+        m4_5: UInt64,
+        active_clocks: UInt64,
+        mech_hash32: UInt32,
+        stage_gate_id: UInt16,
+        polarity_i8: Int8,
+        flags_u8: UInt8,
+        pruned_branches: UInt32,
+        mut out_rec: CausalBitLedgerRecord64,
+    ) raises {
+        imm ks, imm k_seal_m4, imm m4_wire_dev, imm m4_wire_host,
+    }:
+        var pol_u8 = UInt8(Int(polarity_i8) + 256) if Int(polarity_i8) < 0 else UInt8(Int(polarity_i8))
+        ks.enqueue_function(
+            k_seal_m4, m4_wire_dev,
+            m4_1, m4_2, m4_3, m4_4, m4_5, active_clocks,
+            mech_hash32, stage_gate_id, pol_u8, flags_u8, pruned_branches,
+            grid_dim=1, block_dim=32,
+        )
+        ks.synchronize()
+        var wire_u8 = m4_wire_host.unsafe_ptr().unsafe_bitcast[UInt8]()
+        var vec64 = wire_u8.unsafe_load[width=64, alignment=8]()
+        out_rec = parse_causal_bit_ledger_simd64(vec64)
+
+    # Helper: aggregate non-atomic per-CTA telemetry & seal Conditional-Plug (0xd6a7e010) + Ring2-DMA-Streamer (0x98135907) M4 records
+    def aggregate_and_seal_cycle_m4(
+        m_cols: Int,
+        committed_cols: Int,
+        m_draft_steps: Int,
+        bypass_mode: Int,
+        fold_h2d_b: Int64,
+        plug_dma_b: Int64,
+        dma_descs_total: Int,
+        dma_lines64_total: Int64,
+        stage_gate: UInt16,
+        mut out_req_b: Int64,
+        mut out_col_hit_b: Int64,
+        mut out_union_b: Int64,
+        mut out_pre_res_b: Int64,
+        mut out_post_res_b: Int64,
+        mut out_kse_miss_b: Int64,
+        mut out_pruned_u64: UInt64,
+        mut out_dma_rec: CausalBitLedgerRecord64,
+        mut out_cond_rec: CausalBitLedgerRecord64,
+    ) raises {
+        imm cfg, imm cta_sel_stats_host, imm cta_patch_stats_host, imm gemv_clocks_host,
+        imm w8pref_cols_host, imm seal_and_parse_m4,
+    }:
+        var req_b_sum = Int64(0)
+        var pre_hit_b_sum = Int64(0)
+        var pat_hit_b_sum = Int64(0)
+        var uni_b_sum = Int64(0)
+        var pre_b_sum = Int64(0)
+        var pst_b_sum = Int64(0)
+        var mis_b_sum = Int64(0)
+        var kse_b_sum = Int64(0)
+        var m4_1 = UInt64(0)
+        var m4_2 = UInt64(0)
+        var m4_3 = UInt64(0)
+        var m4_4 = UInt64(0)
+        var active_clocks = UInt64(0)
+        var pruned_total = UInt64(0)
+
+        var ntiles_all = ceildiv(m_cols, BCOL)
+        var ntiles_acc = ceildiv(committed_cols, BCOL)
+        var ntiles_rej = ntiles_all - ntiles_acc
+        var acc_drafts = (committed_cols - 1) if (m_draft_steps > 0 and committed_cols > 0) else 0
+        if acc_drafts > m_draft_steps:
+            acc_drafts = m_draft_steps
+        var rej_drafts = m_draft_steps - acc_drafts
+        var w8_m_upd = m_cols if m_cols <= 8 else 8
+
+        for i_lin in range(cfg.n_layers * 4):
+            var c = i_lin & 3
+            var n = cfg.nout[c]
+            var kd = cfg.kin[c]
+            var rb = cfg.row_b[c]
+            var fold_bytes_lin = Int64(n * kd // 2)
+            var fold_sectors_lin = Int64(ceildiv(Int(fold_bytes_lin), 32))
+            var scales_bits_lin = UInt64((n * kd // 64) * 32)
+            var srow_coll2_bits_lin = UInt64((n + kd) * 32)
+            var w8_words_lin = UInt64(ceildiv(kd, 64))
+
+            m4_1 += UInt64(ntiles_all + m_draft_steps) * scales_bits_lin
+            m4_1 += srow_coll2_bits_lin
+            if m_draft_steps > 0 and bypass_mode == 0:
+                m4_1 += UInt64(kd * 32)
+            m4_1 += UInt64(w8_m_upd) * w8_words_lin * UInt64(64)
+
+            m4_2 += UInt64(ntiles_acc + acc_drafts) * UInt64(fold_bytes_lin) * UInt64(8)
+            m4_4 += UInt64(ntiles_rej + rej_drafts) * UInt64(fold_bytes_lin) * UInt64(8)
+            m4_3 += UInt64(ntiles_all + m_draft_steps) * UInt64(fold_sectors_lin) * UInt64(256)
+
+            for t_i in range(ntiles_all):
+                var col0_t = t_i * BCOL
+                if col0_t < MAX_K:
+                    active_clocks += gemv_clocks_host[i_lin * MAX_K + col0_t]
+
+            var sectors_per_plug_row = Int64(ceildiv(rb, 32))
+            for col in range(m_cols):
+                var sbase = (i_lin * MAX_K + col) * 8
+                var pbase = (i_lin * MAX_K + col) * 4
+                var req_b = cta_sel_stats_host[sbase + 0]
+                var pre_hit_b = cta_sel_stats_host[sbase + 1]
+                var uni_b = cta_sel_stats_host[sbase + 2]
+                var pre_b = cta_sel_stats_host[sbase + 3]
+                var pst_b = cta_sel_stats_host[sbase + 4]
+                var mis_b = cta_sel_stats_host[sbase + 5]
+                var sel_clk_i = cta_sel_stats_host[sbase + 6]
+                var pruned_i = cta_sel_stats_host[sbase + 7]
+
+                var pat_hit_b = cta_patch_stats_host[pbase + 0]
+                var kse_b = cta_patch_stats_host[pbase + 1]
+                var pat_clk_i = cta_patch_stats_host[pbase + 2]
+                var cor_clk_i = cta_patch_stats_host[pbase + 3]
+
+                req_b_sum += req_b
+                pre_hit_b_sum += pre_hit_b
+                pat_hit_b_sum += pat_hit_b
+                uni_b_sum += uni_b
+                pre_b_sum += pre_b
+                pst_b_sum += pst_b
+                mis_b_sum += mis_b
+                kse_b_sum += kse_b
+
+                var nsel_est = (req_b // Int64(rb)) if rb > 0 else Int64(0)
+                if Int(w8pref_cols_host[col]) != 0:
+                    m4_1 += w8_words_lin * UInt64(8 * 64)
+                m4_1 += UInt64(nsel_est) * UInt64(WAYS * 64)
+                m4_3 += UInt64(nsel_est * sectors_per_plug_row) * UInt64(256)
+
+                if col < committed_cols:
+                    if bypass_mode == 0 and kse_b > 0:
+                        var useful_b = (req_b - kse_b) if req_b >= kse_b else Int64(0)
+                        m4_2 += UInt64(useful_b) * UInt64(8)
+                        m4_4 += UInt64(kse_b) * UInt64(8)
+                    else:
+                        m4_2 += UInt64(req_b) * UInt64(8)
+                else:
+                    m4_4 += UInt64(req_b) * UInt64(8)
+
+                if sel_clk_i > 0:
+                    active_clocks += UInt64(sel_clk_i)
+                if pat_clk_i > 0:
+                    active_clocks += UInt64(pat_clk_i)
+                if cor_clk_i > 0:
+                    active_clocks += UInt64(cor_clk_i)
+                if pruned_i > 0:
+                    pruned_total += UInt64(pruned_i)
+
+        m4_1 += UInt64(dma_descs_total) * UInt64(128)
+        m4_3 += UInt64(ceildiv(Int(fold_h2d_b + plug_dma_b), 32)) * UInt64(256)
+
+        var bits_per_committed_tok = UInt64(cfg.n_layers * 2 * cfg.nkv * cfg.hd * 32 + cfg.h_dim * 16 + 32)
+        var m4_5 = UInt64(committed_cols) * bits_per_committed_tok
+        var pol_cond = GLINT_M4_POLARITY_POS if m4_5 > UInt64(0) else GLINT_M4_POLARITY_ZERO
+        var flags_cond = GLINT_M4_FLAG_MVE_NOT_METER_LOCK | GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_CLOCK_GPU_SM_CLOCK64
+        var pruned_u32 = UInt32(0xFFFF_FFFF) if pruned_total > UInt64(0xFFFF_FFFF) else UInt32(pruned_total)
+
+        out_req_b = req_b_sum
+        out_col_hit_b = pre_hit_b_sum
+        _ = pat_hit_b_sum
+        out_union_b = uni_b_sum
+        out_pre_res_b = pre_b_sum
+        out_post_res_b = pst_b_sum
+        out_kse_miss_b = mis_b_sum if bypass_mode == 1 else kse_b_sum
+        out_pruned_u64 = pruned_total
+
+        var dma_m4_1 = UInt64(dma_descs_total) * UInt64(128 + WAYS * 64)
+        var dma_m4_2 = UInt64(fold_h2d_b + plug_dma_b) * UInt64(8)
+        var dma_m4_3 = (UInt64(dma_lines64_total) + UInt64(ceildiv(Int(fold_h2d_b), 64))) * UInt64(512)
+        if dma_m4_3 < dma_m4_2:
+            dma_m4_3 = UInt64(ceildiv(Int(fold_h2d_b + plug_dma_b), 64)) * UInt64(512)
+        var dma_m4_4 = UInt64(kse_b_sum if bypass_mode == 0 else Int64(0)) * UInt64(8)
+        var dma_m4_5 = dma_m4_2
+        var dma_pol = GLINT_M4_POLARITY_POS if dma_m4_5 > UInt64(0) else GLINT_M4_POLARITY_ZERO
+        var dma_flags = (
+            GLINT_M4_FLAG_MVE_NOT_METER_LOCK
+            | GLINT_M4_FLAG_CPU_64B_LINE
+            | GLINT_M4_FLAG_GPU_32B_SECTOR
+            | GLINT_M4_CLOCK_GPU_SM_CLOCK64
+        )
+        seal_and_parse_m4(
+            dma_m4_1, dma_m4_2, dma_m4_3, dma_m4_4, dma_m4_5,
+            active_clocks, GLINT_M4_HASH_RING2_DMA, stage_gate, dma_pol, dma_flags, UInt32(0), out_dma_rec,
+        )
+
+        seal_and_parse_m4(
+            m4_1, m4_2, m4_3, m4_4, m4_5,
+            active_clocks, GLINT_M4_HASH_COND_PLUG, stage_gate, pol_cond, flags_cond, pruned_u32, out_cond_rec,
+        )
 
     # =========================================================================
     # SELF-TEST SUITE: BANG_BANG_REJECTION + EVICTION_NEGATIVE_CONTROL + CACHE_BIT_EXACT
@@ -2583,7 +3061,7 @@ def main() raises:
                 caught_one = True
         if not (caught_zero and caught_one):
             raise Error("BANG_BANG_REJECTION self-check failed")
-        print("[1/3] BANG_BANG_REJECTION PASS: interior shares verified, 0.0/1.0 rejected")
+        print("[1/4] BANG_BANG_REJECTION PASS: interior shares verified, 0.0/1.0 rejected")
 
         # 2. EVICTION_NEGATIVE_CONTROL
         var coll9 = List[Int]()
@@ -2692,14 +3170,14 @@ def main() raises:
 
         ctx.enqueue_copy(dst_buf=sel_slot_1, src_buf=ssl_hit_h)
         ctx.enqueue_copy(dst_buf=yout0_1, src_buf=zero_y_h)
-        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), grid_dim=(ceildiv(cfg.qkv_dim, 128), KS, 1), block_dim=128)
+        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, cta_patch_stats_dev, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), Int32(0), grid_dim=(ceildiv(cfg.qkv_dim, 256), KS, 1), block_dim=128)
         ctx.enqueue_function(k_comb_m, part_buf, yout0_1, Int32(cfg.qkv_dim), grid_dim=(ceildiv(cfg.qkv_dim, 128), 1), block_dim=128)
         ctx.enqueue_copy(dst_buf=y_hyb_h, src_buf=yout0_1)
         ctx.synchronize()
 
         ctx.enqueue_copy(dst_buf=sel_slot_1, src_buf=ssl_kse_h)
         ctx.enqueue_copy(dst_buf=yout0_1, src_buf=zero_y_h)
-        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), grid_dim=(ceildiv(cfg.qkv_dim, 128), KS, 1), block_dim=128)
+        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, cta_patch_stats_dev, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), Int32(0), grid_dim=(ceildiv(cfg.qkv_dim, 256), KS, 1), block_dim=128)
         ctx.enqueue_function(k_comb_m, part_buf, yout0_1, Int32(cfg.qkv_dim), grid_dim=(ceildiv(cfg.qkv_dim, 128), 1), block_dim=128)
         ctx.enqueue_copy(dst_buf=y_kse_h, src_buf=yout0_1)
         ctx.synchronize()
@@ -2731,7 +3209,7 @@ def main() raises:
                 UInt32(50), UInt32(51), grid_dim=1, block_dim=128,
             )
             ctx.synchronize()
-            print("[2/3] EVICTION_NEGATIVE_CONTROL PASS: active-pin protected (conflict=1, 0 overflow), 9th-way KSE fallback 0-ULP exact")
+            print("[2/4] EVICTION_NEGATIVE_CONTROL PASS: active-pin protected (conflict=1, 0 overflow), 9th-way KSE fallback 0-ULP exact (32B/warp)")
 
             # 3. Full Multi-Cycle CACHE_BIT_EXACT Gate (2 cycles x 4 tokens = 8 positions: Batched DMA Pool+Patch vs Bypass KSE)
             var loss_prod = List[UInt32]()
@@ -2740,7 +3218,11 @@ def main() raises:
             var top1_bypass = List[Int]()
             var st_dma_b = Int64(0)
             var st_fold_b = Int64(0)
-            var st_dma_ns = 0
+            var st_dma_descs = 0
+            var st_dma_lines64 = Int64(0)
+            var st_m4_cond = CausalBitLedgerRecord64(0, 0, 0, 0, 0, 0, GLINT_M4_HASH_COND_PLUG, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0)
+            var st_m4_dma = CausalBitLedgerRecord64(0, 0, 0, 0, 0, 0, GLINT_M4_HASH_RING2_DMA, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0)
+            var st_pruned_u64 = UInt64(0)
 
             for mode_pass in range(2):
                 var bp_flag = mode_pass
@@ -2755,18 +3237,45 @@ def main() raises:
                     for i_lin in range(cfg.n_layers * 4):
                         for col in range(m_t):
                             nsel_cols_host[i_lin * MAX_K + col] = Int32(k_floor_l[i_lin] if (cyc_t == 1 and col < 2) else k_ref_l[i_lin])
-                    for st_i in range(8):
-                        cyc_stats_host[st_i] = 0
 
+                    var cyc_dma_b_one = Int64(0)
+                    var cyc_fold_b_one = Int64(0)
+                    var cyc_descs_one = 0
+                    var cyc_lines64_one = Int64(0)
                     var cyc_seq_base = UInt32((cyc_t + 1) * 512)
                     var u_stamp = Int32((cyc_t + 1) * 10)
                     run_embed(m_t, 0)
-                    run_all_layers(m_t, q_b, False, False, True, False, True, bp_flag, cyc_seq_base, u_stamp, st_fold_b, st_dma_b, st_dma_ns)
+                    run_all_layers(
+                        m_t, q_b, False, False, True, False, True, bp_flag, cyc_seq_base, u_stamp,
+                        cyc_fold_b_one, cyc_dma_b_one, cyc_descs_one, cyc_lines64_one,
+                    )
                     var st_fnorm = fnorm
                     ks.enqueue_function(k_norm_m, x, st_fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_t, block_dim=256)
-                    run_logits(m_t, st_fold_b)
+                    run_logits(m_t, cyc_fold_b_one)
                     ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=m_t, block_dim=256)
                     ks.synchronize()
+                    ctx.synchronize()
+
+                    if mode_pass == 0:
+                        st_dma_b += cyc_dma_b_one
+                        st_fold_b += cyc_fold_b_one
+                        st_dma_descs += cyc_descs_one
+                        st_dma_lines64 += cyc_lines64_one
+                        var sr_req = Int64(0)
+                        var sr_hit = Int64(0)
+                        var sr_uni = Int64(0)
+                        var sr_pre = Int64(0)
+                        var sr_pst = Int64(0)
+                        var sr_kse = Int64(0)
+                        aggregate_and_seal_cycle_m4(
+                            m_t, m_t - 1, 0, bp_flag,
+                            cyc_fold_b_one, cyc_dma_b_one, cyc_descs_one, cyc_lines64_one,
+                            UInt16(cyc_t + 1),
+                            sr_req, sr_hit, sr_uni, sr_pre, sr_pst, sr_kse, st_pruned_u64, st_m4_dma, st_m4_cond,
+                        )
+                        if Int(pin_conflicts_host[0]) == 0 and sr_kse > 0:
+                            raise Error("Unexpected KSE fallback bytes with 0 pin_conflicts!")
+
                     for col in range(m_t):
                         var lb = bitcast[DType.uint32, 1](v_loss_host[col])
                         if mode_pass == 0:
@@ -2778,12 +3287,78 @@ def main() raises:
 
             if st_dma_b <= 0:
                 raise Error("Batched Copy-Engine DMA transferred 0 bytes during CACHE_BIT_EXACT self-test!")
-            if Int(pin_conflicts_host[0]) == 0 and cyc_stats_host[6] > 0:
-                raise Error("Unexpected KSE fallback bytes with 0 pin_conflicts!")
             for p_i in range(8):
                 if loss_prod[p_i] != loss_bypass[p_i] or top1_prod[p_i] != top1_bypass[p_i]:
                     raise Error("CACHE_BIT_EXACT failed at pos " + String(p_i))
-            print("[3/3] CACHE_BIT_EXACT PASS: 8/8 positions (batched Copy-Engine DMA", st_dma_b, "B + slot-patch vs Bypass KSE) 0.0-ULP identical!")
+            print("[3/4] CACHE_BIT_EXACT PASS: 8/8 positions (BCOL=2 GEMV + 32B/warp Hybrid + Copy-Engine DMA", st_dma_b, "B vs Bypass KSE) 0.0-ULP identical!")
+
+            # 4. Schema M4 64-Byte CausalBitLedgerRecord64 CRC32C & 0x07 Fail-Closed GPU Wire Lock
+            if not st_m4_cond.mve_not_meter_locked() or not st_m4_dma.mve_not_meter_locked():
+                raise Error("Schema M4 self-test failed: MVE_NOT_METER_LOCK bit missing")
+            if (
+                st_m4_cond.overhead_structural_bits == UInt64(0)
+                or st_m4_cond.payload_useful_bits_moved == UInt64(0)
+                or st_m4_cond.physical_line_or_sector_bits < st_m4_cond.payload_useful_bits_moved
+                or st_m4_cond.speculative_or_pruned_bits == UInt64(0)
+                or st_m4_cond.committed_bits_generated == UInt64(0)
+                or st_m4_cond.active_clocks_delta == UInt64(0)
+                or st_m4_cond.atms_pruned_branch_count == UInt32(0)
+            ):
+                raise Error("Schema M4 self-test failed: unexpected zero or non-monotonic M4 counter")
+
+            var flags_open = GLINT_M4_FLAG_MVE_NOT_METER_LOCK | GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_CLOCK_GPU_SM_CLOCK64
+            var valid_open = CausalBitLedgerRecord64(0, 0, 0, 0, 0, 0, GLINT_M4_HASH_COND_PLUG, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0)
+            seal_and_parse_m4(
+                UInt64(512), UInt64(0), UInt64(0), UInt64(0), UInt64(0),
+                UInt64(64), GLINT_M4_HASH_COND_PLUG, UInt16(99), GLINT_M4_POLARITY_OPEN_0X07, flags_open, UInt32(16), valid_open,
+            )
+            if valid_open.route_polarity_code != GLINT_M4_POLARITY_OPEN_0X07:
+                raise Error("Valid 0x07 OPEN GPU M4 record failed round-trip")
+
+            var caught_open_m42 = False
+            var caught_open_m44 = False
+            var caught_open_m45 = False
+            var bad_open = valid_open
+            try:
+                seal_and_parse_m4(
+                    UInt64(512), UInt64(256), UInt64(256), UInt64(0), UInt64(0),
+                    UInt64(64), GLINT_M4_HASH_COND_PLUG, UInt16(99), GLINT_M4_POLARITY_OPEN_0X07, flags_open, UInt32(0), bad_open,
+                )
+            except e_m42:
+                if "GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED" in String(e_m42):
+                    caught_open_m42 = True
+            try:
+                seal_and_parse_m4(
+                    UInt64(512), UInt64(0), UInt64(256), UInt64(256), UInt64(0),
+                    UInt64(64), GLINT_M4_HASH_COND_PLUG, UInt16(99), GLINT_M4_POLARITY_OPEN_0X07, flags_open, UInt32(0), bad_open,
+                )
+            except e_m44:
+                if "GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED" in String(e_m44):
+                    caught_open_m44 = True
+            try:
+                seal_and_parse_m4(
+                    UInt64(512), UInt64(0), UInt64(0), UInt64(0), UInt64(128),
+                    UInt64(64), GLINT_M4_HASH_COND_PLUG, UInt16(99), GLINT_M4_POLARITY_OPEN_0X07, flags_open, UInt32(0), bad_open,
+                )
+            except e_m45:
+                if "GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED" in String(e_m45):
+                    caught_open_m45 = True
+            if not (caught_open_m42 and caught_open_m44 and caught_open_m45):
+                raise Error("Schema M4 0x07 OPEN fail-closed lock failed to reject non-zero M4.2/M4.4/M4.5!")
+
+            print(
+                "[4/4] SCHEMA_M4_LEDGER_AND_0X07_LOCK PASS:",
+                "m4_schema", GLINT_M4_SCHEMA_STR,
+                "m4_crc32c_hex", format_hex_u32(st_m4_cond.record_crc32c),
+                "m4_dma_crc32c_hex", format_hex_u32(st_m4_dma.record_crc32c),
+                "m4_1_overhead_bits", st_m4_cond.overhead_structural_bits,
+                "m4_2_payload_bits", st_m4_cond.payload_useful_bits_moved,
+                "m4_3_sector_bits", st_m4_cond.physical_line_or_sector_bits,
+                "m4_4_speculative_bits", st_m4_cond.speculative_or_pruned_bits,
+                "m4_5_committed_bits", st_m4_cond.committed_bits_generated,
+                "m4_active_clocks_delta", st_m4_cond.active_clocks_delta,
+                "m4_atms_pruned_branches", st_pruned_u64,
+            )
             print("WAVE2_SELFTEST_ALL_GREEN")
 
     # =========================================================================
@@ -2825,8 +3400,6 @@ def main() raises:
         var global_cyc_id = 1
         var prefill_ns = 0
         var decode_ns = 0
-        var total_draft_ns = 0
-        var total_verify_ns = 0
         var total_drafts = 0
         var total_accepted_drafts = 0
         var total_verify_cycles = 0
@@ -2841,7 +3414,13 @@ def main() raises:
         var sum_plug_kse_miss_bytes = Int64(0)
         var sum_fold_h2d_bytes = Int64(0)
         var sum_fresh_h2d_bytes = Int64(0)
-        var sum_exposed_transfer_ms = Float64(0.0)
+        var sum_m4_1_overhead_bits = UInt64(0)
+        var sum_m4_2_payload_bits = UInt64(0)
+        var sum_m4_3_sector_bits = UInt64(0)
+        var sum_m4_4_speculative_bits = UInt64(0)
+        var sum_m4_5_committed_bits = UInt64(0)
+        var sum_m4_active_clocks = UInt64(0)
+        var sum_m4_pruned_branches = UInt64(0)
         var max_kv_rel_err_all = Float64(0.0)
         var max_kv_vel_err_all = Float64(0.0)
         var sum_kv_vel_err_all = Float64(0.0)
@@ -2852,7 +3431,7 @@ def main() raises:
         for pi in range(n_prompts):
             reset_arena()
 
-            # 1. Prompt Prefill (q = 0..62)
+            # 1. Prompt Prefill (q = 0..62) — outer Telos boundary timer ONLY (S97-S99)
             var tp0 = perf_counter_ns()
             var q_pre = 0
             while q_pre < 63:
@@ -2866,17 +3445,16 @@ def main() raises:
                     for col in range(mp):
                         nsel_cols_host[i_lin * MAX_K + col] = Int32(k_ref_l[i_lin])
 
-                for st_i in range(8):
-                    cyc_stats_host[st_i] = 0
                 var cyc_seq_p = UInt32(global_cyc_id * 512)
                 var u_stamp_p = Int32(global_cyc_id * 8)
                 global_cyc_id += 1
 
                 var pre_fold_b = Int64(0)
                 var pre_dma_b = Int64(0)
-                var pre_dma_ns = 0
+                var pre_dma_descs = 0
+                var pre_dma_lines64 = Int64(0)
                 run_embed(mp, 0)
-                run_all_layers(mp, q_pre, False, False, True, False, True, bypass_env, cyc_seq_p, u_stamp_p, pre_fold_b, pre_dma_b, pre_dma_ns)
+                run_all_layers(mp, q_pre, False, False, True, False, True, bypass_env, cyc_seq_p, u_stamp_p, pre_fold_b, pre_dma_b, pre_dma_descs, pre_dma_lines64)
                 ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=mp, block_dim=256)
                 run_logits(mp, pre_fold_b)
                 ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=mp, block_dim=256)
@@ -2888,7 +3466,7 @@ def main() raises:
                 q_pre += mp
             prefill_ns += Int(perf_counter_ns() - tp0)
 
-            # 2. Selective-Interior Draft-Verify Decode (q = 63 .. 63 + gen_steps - 1)
+            # 2. Selective-Interior Draft-Verify Decode (q = 63 .. 63 + gen_steps - 1) — outer Telos boundary timer ONLY
             var td0 = perf_counter_ns()
             var q_cur = 63
             var cur_tok = toks[pi * tok_stride + roll_off + 63]
@@ -2904,18 +3482,20 @@ def main() raises:
                 var m_draft = 0
                 var d0_prestage_b = Int64(0)
                 var d0_desc_cnt = 0
+                var d0_lines64 = Int64(0)
                 var d0_dma_queued = False
                 var cyc_fold_h2d_b = Int64(0)
                 var cyc_plug_dma_b = Int64(0)
-                var cyc_plug_dma_ns = 0
+                var cyc_plug_dma_descs = 0
+                var cyc_plug_dma_lines64 = Int64(0)
 
-                var t_dr0 = perf_counter_ns()
                 for d in range(max_drafts):
                     var q_pos = q_cur + d
                     var dummy_pb = Int64(0)
-                    var dummy_pns = 0
+                    var dummy_pdescs = 0
+                    var dummy_plines = Int64(0)
                     run_embed(1, d)
-                    run_all_layers(1, q_pos, True, (d == 0), True, False, False, bypass_env, cyc_seq_base, u_stamp, cyc_fold_h2d_b, dummy_pb, dummy_pns)
+                    run_all_layers(1, q_pos, True, (d == 0), True, False, False, bypass_env, cyc_seq_base, u_stamp, cyc_fold_h2d_b, dummy_pb, dummy_pdescs, dummy_plines)
                     ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=1, block_dim=256)
                     run_logits(1, cyc_fold_h2d_b)
                     ks.enqueue_function(k_draft_end, lg, tok_dev, draft_out_dev, Int32(d + 1), Int32(cfg.vocab_size), grid_dim=1, block_dim=256)
@@ -2925,6 +3505,7 @@ def main() raises:
                         for i_lin in range(cfg.n_layers * 4):
                             var nm_i = Int(d0_cnt_host[i_lin])
                             var rb_i = cfg.row_b[i_lin & 3]
+                            var lines_i = Int64(ceildiv(rb_i, 64))
                             var src_p = plugk_host[i_lin].imm_ptr()
                             for m_i in range(nm_i):
                                 if slab_used + rb_i > DMA_SLAB_BYTES or d0_desc_cnt >= DMA_MAX_DESCS:
@@ -2941,6 +3522,7 @@ def main() raises:
                                 dma_desc_host[d0_desc_cnt * 4 + 3] = Int32(rb_i)
                                 slab_used += rb_i
                                 d0_desc_cnt += 1
+                                d0_lines64 += lines_i
                         if d0_desc_cnt > 0:
                             var src_view = dma_stage_host.create_sub_buffer[DType.uint8](0, slab_used)
                             var dst_view = dma_stage_dev.create_sub_buffer[DType.uint8](0, slab_used)
@@ -2963,8 +3545,6 @@ def main() raises:
                         if d + 1 < max_drafts:
                             total_early_stops += 1
                         break
-                var cyc_draft_ns = Int(perf_counter_ns() - t_dr0)
-                total_draft_ns += cyc_draft_ns
 
                 var m_verify = m_draft + 1
                 for col in range(m_verify):
@@ -2978,11 +3558,8 @@ def main() raises:
                     for i_lin in range(cfg.n_layers * 4):
                         nsel_cols_host[i_lin * MAX_K + col] = Int32(k_floor_l[i_lin] if is_conf else k_ref_l[i_lin])
 
-                for st_i in range(8):
-                    cyc_stats_host[st_i] = 0
                 var conflicts_before = Int(pin_conflicts_host[0])
 
-                var tv0 = perf_counter_ns()
                 if d0_dma_queued:
                     ks.enqueue_wait_for(ev_dma_done)
                     ks.enqueue_function(
@@ -2993,17 +3570,20 @@ def main() raises:
                         grid_dim=d0_desc_cnt, block_dim=128,
                     )
                     cyc_plug_dma_b += d0_prestage_b
+                    cyc_plug_dma_descs += d0_desc_cnt
+                    cyc_plug_dma_lines64 += d0_lines64
 
                 run_embed(m_verify, 0)
-                run_all_layers(m_verify, q_cur, False, False, True, False, True, bypass_env, cyc_seq_base, u_stamp, cyc_fold_h2d_b, cyc_plug_dma_b, cyc_plug_dma_ns)
+                run_all_layers(
+                    m_verify, q_cur, False, False, True, False, True, bypass_env, cyc_seq_base, u_stamp,
+                    cyc_fold_h2d_b, cyc_plug_dma_b, cyc_plug_dma_descs, cyc_plug_dma_lines64,
+                )
                 ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_verify, block_dim=256)
                 run_logits(m_verify, cyc_fold_h2d_b)
                 ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=m_verify, block_dim=256)
                 ks.enqueue_function(k_mrg_m, lg, v_top1_dev, v_mrg_dev, Int32(cfg.vocab_size), grid_dim=m_verify, block_dim=256)
                 ks.synchronize()
                 ctx.synchronize()
-                var cyc_verify_ns = Int(perf_counter_ns() - tv0)
-                total_verify_ns += cyc_verify_ns
                 total_verify_cycles += 1
                 var cyc_conflicts = Int(pin_conflicts_host[0]) - conflicts_before
 
@@ -3050,24 +3630,28 @@ def main() raises:
                         cur_tok = Int32(v_bonus)
                     q_cur = q_cur + m_draft + 1
 
-                # Honest telemetry accounting (zero-deficit veto removed)
-                var c_req = cyc_stats_host[0]
-                var c_col_hit = cyc_stats_host[1]
-                var c_union = cyc_stats_host[2]
-                var c_pre_res = cyc_stats_host[3]
-                var c_post_res = cyc_stats_host[4]
-                var c_kse_miss = cyc_stats_host[5] if bypass_env == 1 else cyc_stats_host[6]
+                # Genuine 64B Schema M4 CausalBitLedgerRecord64 GPU-sealed telemetry (zero wall-clock / synthetic BW proxies)
+                var c_req = Int64(0)
+                var c_col_hit = Int64(0)
+                var c_union = Int64(0)
+                var c_pre_res = Int64(0)
+                var c_post_res = Int64(0)
+                var c_kse_miss = Int64(0)
+                var cyc_pruned_u64 = UInt64(0)
+                var cyc_m4_dma = CausalBitLedgerRecord64(
+                    0, 0, 0, 0, 0, 0, GLINT_M4_HASH_RING2_DMA, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0
+                )
+                var cyc_m4_cond = CausalBitLedgerRecord64(
+                    0, 0, 0, 0, 0, 0, GLINT_M4_HASH_COND_PLUG, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0
+                )
+                var cyc_gate_u16 = UInt16(total_verify_cycles & 0xFFFF)
+                aggregate_and_seal_cycle_m4(
+                    m_verify, committed_this_cyc, m_draft, bypass_env,
+                    cyc_fold_h2d_b, cyc_plug_dma_b, cyc_plug_dma_descs, cyc_plug_dma_lines64,
+                    cyc_gate_u16,
+                    c_req, c_col_hit, c_union, c_pre_res, c_post_res, c_kse_miss, cyc_pruned_u64, cyc_m4_dma, cyc_m4_cond,
+                )
                 var c_fresh_h2d = cyc_fold_h2d_b + cyc_plug_dma_b + c_kse_miss
-                var t_ver_ms = Float64(cyc_verify_ns) / 1e6
-                var t_dr_ms = Float64(cyc_draft_ns) / 1e6
-                var exposed_xfer_ms = Float64(cyc_plug_dma_ns) / 1e6
-                if split.regime == 2:
-                    # Include measured rolling fold/lm_head transfer duration beyond overlapped compute baseline
-                    var total_h2d_est_ms = Float64(cyc_fold_h2d_b + cyc_plug_dma_b) / 11.28e6
-                    if total_h2d_est_ms > exposed_xfer_ms:
-                        exposed_xfer_ms = total_h2d_est_ms
-                    if exposed_xfer_ms > t_ver_ms + t_dr_ms:
-                        exposed_xfer_ms = t_ver_ms + t_dr_ms
 
                 sum_req_bytes += c_req
                 sum_col_hit_bytes += c_col_hit
@@ -3078,7 +3662,13 @@ def main() raises:
                 sum_plug_kse_miss_bytes += c_kse_miss
                 sum_fold_h2d_bytes += cyc_fold_h2d_b
                 sum_fresh_h2d_bytes += c_fresh_h2d
-                sum_exposed_transfer_ms += exposed_xfer_ms
+                sum_m4_1_overhead_bits += cyc_m4_cond.overhead_structural_bits
+                sum_m4_2_payload_bits += cyc_m4_cond.payload_useful_bits_moved
+                sum_m4_3_sector_bits += cyc_m4_cond.physical_line_or_sector_bits
+                sum_m4_4_speculative_bits += cyc_m4_cond.speculative_or_pruned_bits
+                sum_m4_5_committed_bits += cyc_m4_cond.committed_bits_generated
+                sum_m4_active_clocks += cyc_m4_cond.active_clocks_delta
+                sum_m4_pruned_branches += cyc_pruned_u64
 
                 var inter_hit = Float64(c_pre_res) / Float64(c_union) if c_union > 0 else 0.0
                 var per_col_hit = Float64(c_col_hit) / Float64(c_req) if c_req > 0 else 0.0
@@ -3095,7 +3685,6 @@ def main() raises:
                         + String(",\"cycle_union_bytes_in\":") + String(c_union)
                         + String(",\"compute_repr_out\":\"fp32_on_fly_q4sym_x_srow_8x\"")
                         + String(",\"compute_repr_fp32_bytes_out\":") + String(c_req * 8)
-                        + String(",\"unfold_live_window_ms\":") + String(t_ver_ms / Float64(cfg.n_layers * 4))
                         + String(",\"pool_hit_rate\":") + String(inter_hit)
                         + String(",\"inter_cycle_slot_hit_rate\":") + String(inter_hit)
                         + String(",\"per_col_slot_hit_rate\":") + String(per_col_hit)
@@ -3104,9 +3693,19 @@ def main() raises:
                         + String(",\"plug_kse_miss_bytes_per_cycle\":") + String(c_kse_miss)
                         + String(",\"pin_conflicts\":") + String(cyc_conflicts)
                         + String(",\"fresh_h2d_bytes_per_cycle\":") + String(c_fresh_h2d)
-                        + String(",\"exposed_transfer_ms\":") + String(exposed_xfer_ms)
-                        + String(",\"draft_ms\":") + String(t_dr_ms)
-                        + String(",\"verify_ms\":") + String(t_ver_ms)
+                        + String(",\"m4_schema\":\"") + GLINT_M4_SCHEMA_STR + String("\"")
+                        + String(",\"m4_crc32c_hex\":\"") + format_hex_u32(cyc_m4_cond.record_crc32c) + String("\"")
+                        + String(",\"m4_1_overhead_bits\":") + String(cyc_m4_cond.overhead_structural_bits)
+                        + String(",\"m4_2_payload_bits\":") + String(cyc_m4_cond.payload_useful_bits_moved)
+                        + String(",\"m4_3_sector_bits\":") + String(cyc_m4_cond.physical_line_or_sector_bits)
+                        + String(",\"m4_4_speculative_bits\":") + String(cyc_m4_cond.speculative_or_pruned_bits)
+                        + String(",\"m4_5_committed_bits\":") + String(cyc_m4_cond.committed_bits_generated)
+                        + String(",\"m4_active_clocks_delta\":") + String(cyc_m4_cond.active_clocks_delta)
+                        + String(",\"m4_atms_pruned_branches\":") + String(cyc_pruned_u64)
+                        + String(",\"m4_dma_crc32c_hex\":\"") + format_hex_u32(cyc_m4_dma.record_crc32c) + String("\"")
+                        + String(",\"m4_dma_1_overhead_bits\":") + String(cyc_m4_dma.overhead_structural_bits)
+                        + String(",\"m4_dma_2_payload_bits\":") + String(cyc_m4_dma.payload_useful_bits_moved)
+                        + String(",\"m4_dma_3_line_bits\":") + String(cyc_m4_dma.physical_line_or_sector_bits)
                         + String("}\n")
                     )
 
@@ -3131,15 +3730,16 @@ def main() raises:
 
                 var ref_fb = Int64(0)
                 var ref_db = Int64(0)
-                var ref_dns = 0
+                var ref_ddescs = 0
+                var ref_dlines = Int64(0)
                 run_embed(mr, 0)
-                run_all_layers(mr, q_r, False, False, True, True, True, 1, UInt32(0), Int32(-100), ref_fb, ref_db, ref_dns)
+                run_all_layers(mr, q_r, False, False, True, True, True, 1, UInt32(0), Int32(-100), ref_fb, ref_db, ref_ddescs, ref_dlines)
                 ks.synchronize()
                 q_r += mr
 
             ks.enqueue_function(
                 k_kv_vel, kvk, kvv, ref_kvk, ref_kvv, kv_rel_err_dev,
-                Int32(cfg.nkv), Int32(cfg.hd), Int32(split.ctx_len), Int32(cfg.n_layers), Int32(REF_CTX), Int32(63),
+                Int32(cfg.nkv), Int32(cfg.hd), Int32(split.ctx_len), Int32(cfg.n_layers), Int32(ref_ctx_len), Int32(63),
                 grid_dim=gen_steps, block_dim=256,
             )
             ks.synchronize()
@@ -3197,11 +3797,28 @@ def main() raises:
         var plug_dma_per_cyc = Float64(sum_plug_dma_bytes) / Float64(total_verify_cycles)
         var plug_kse_per_cyc = Float64(sum_plug_kse_miss_bytes) / Float64(total_verify_cycles)
         var fresh_h2d_per_cyc = Float64(sum_fresh_h2d_bytes) / Float64(total_verify_cycles)
-        var exposed_xfer_per_cyc_ms = sum_exposed_transfer_ms / Float64(total_verify_cycles)
         var mean_kv_vel = sum_kv_vel_err_all / gen_toks
-        var v_mean_ms = (Float64(total_verify_ns) / 1e6) / Float64(total_verify_cycles)
-        var d_mean_ms = (Float64(total_draft_ns) / 1e6) / Float64(total_drafts) if total_drafts > 0 else 0.0
         var pin_conflicts_total = Int(pin_conflicts_host[0])
+        var summary_pruned_u32 = UInt32(0xFFFF_FFFF) if sum_m4_pruned_branches > UInt64(0xFFFF_FFFF) else UInt32(sum_m4_pruned_branches)
+        var summary_pol = GLINT_M4_POLARITY_POS if sum_m4_5_committed_bits > UInt64(0) else GLINT_M4_POLARITY_ZERO
+        var summary_flags = GLINT_M4_FLAG_MVE_NOT_METER_LOCK | GLINT_M4_FLAG_GPU_32B_SECTOR | GLINT_M4_CLOCK_GPU_SM_CLOCK64
+        var summary_m4 = CausalBitLedgerRecord64(
+            0, 0, 0, 0, 0, 0, GLINT_M4_HASH_COND_PLUG, 0, GLINT_M4_POLARITY_ZERO, GLINT_M4_FLAG_MVE_NOT_METER_LOCK, 0, 0
+        )
+        seal_and_parse_m4(
+            sum_m4_1_overhead_bits,
+            sum_m4_2_payload_bits,
+            sum_m4_3_sector_bits,
+            sum_m4_4_speculative_bits,
+            sum_m4_5_committed_bits,
+            sum_m4_active_clocks,
+            GLINT_M4_HASH_COND_PLUG,
+            UInt16(total_verify_cycles & 0xFFFF),
+            summary_pol,
+            summary_flags,
+            summary_pruned_u32,
+            summary_m4,
+        )
 
         print(
             "MOJO_WAVE2_SUMMARY policy", policy,
@@ -3223,15 +3840,21 @@ def main() raises:
             "pin_conflicts", pin_conflicts_total,
             "fresh_h2d_MB_per_cycle", fresh_h2d_per_cyc / 1e6,
             "fresh_h2d_MB_per_tok", Float64(sum_fresh_h2d_bytes) / 1e6 / gen_toks,
-            "exposed_transfer_ms", exposed_xfer_per_cyc_ms,
+            "m4_schema", GLINT_M4_SCHEMA_STR,
+            "m4_crc32c_hex", format_hex_u32(summary_m4.record_crc32c),
+            "m4_1_overhead_bits", sum_m4_1_overhead_bits,
+            "m4_2_payload_bits", sum_m4_2_payload_bits,
+            "m4_3_sector_bits", sum_m4_3_sector_bits,
+            "m4_4_speculative_bits", sum_m4_4_speculative_bits,
+            "m4_5_committed_bits", sum_m4_5_committed_bits,
+            "m4_active_clocks_delta", sum_m4_active_clocks,
+            "m4_atms_pruned_branches", sum_m4_pruned_branches,
             "kv_rel_err_max", max_kv_rel_err_all,
             "kv_velocity_err_mean", mean_kv_vel,
             "kv_velocity_err_max", max_kv_vel_err_all,
             "pool_MiB", arena.pool_total_mib,
             "attributable_vram_MiB", attrib_vram_mib,
             "peak_vram_MiB", peak_vram_mib,
-            "verify_mean_ms", v_mean_ms,
-            "draft_mean_ms", d_mean_ms,
             "prefill_s", pre_s,
             "memlock_mode", memlock_mode,
         )
@@ -3249,7 +3872,6 @@ def main() raises:
                 + String(",\"bytes_stored_in\":") + String(sum_req_bytes)
                 + String(",\"compute_repr_out\":\"fp32_on_fly_q4sym_x_srow_8x\"")
                 + String(",\"compute_repr_fp32_bytes_out\":") + String(sum_req_bytes * 8)
-                + String(",\"unfold_live_window_ms\":") + String(v_mean_ms / Float64(cfg.n_layers * 4))
                 + String(",\"pool_hit_rate\":") + String(inter_hit_all)
                 + String(",\"inter_cycle_slot_hit_rate\":") + String(inter_hit_all)
                 + String(",\"per_col_slot_hit_rate\":") + String(per_col_hit_all)
@@ -3258,7 +3880,15 @@ def main() raises:
                 + String(",\"plug_kse_miss_bytes_per_cycle\":") + String(Int64(plug_kse_per_cyc))
                 + String(",\"pin_conflicts_total\":") + String(pin_conflicts_total)
                 + String(",\"fresh_h2d_bytes_per_cycle\":") + String(Int64(fresh_h2d_per_cyc))
-                + String(",\"exposed_transfer_ms\":") + String(exposed_xfer_per_cyc_ms)
+                + String(",\"m4_schema\":\"") + GLINT_M4_SCHEMA_STR + String("\"")
+                + String(",\"m4_crc32c_hex\":\"") + format_hex_u32(summary_m4.record_crc32c) + String("\"")
+                + String(",\"m4_1_overhead_bits\":") + String(sum_m4_1_overhead_bits)
+                + String(",\"m4_2_payload_bits\":") + String(sum_m4_2_payload_bits)
+                + String(",\"m4_3_sector_bits\":") + String(sum_m4_3_sector_bits)
+                + String(",\"m4_4_speculative_bits\":") + String(sum_m4_4_speculative_bits)
+                + String(",\"m4_5_committed_bits\":") + String(sum_m4_5_committed_bits)
+                + String(",\"m4_active_clocks_delta\":") + String(sum_m4_active_clocks)
+                + String(",\"m4_atms_pruned_branches\":") + String(sum_m4_pruned_branches)
                 + String(",\"kv_velocity_err\":") + String(max_kv_vel_err_all)
                 + String(",\"kv_velocity_err_mean\":") + String(mean_kv_vel)
                 + String(",\"kv_rel_err_max\":") + String(max_kv_rel_err_all)
@@ -3312,7 +3942,10 @@ def main() raises:
     _ = sel_cnt_dev.unsafe_ptr()
     _ = union_flags_dev.unsafe_ptr()
     _ = pin_conflicts_host.unsafe_ptr()
-    _ = cyc_stats_host.unsafe_ptr()
+    _ = cta_sel_stats_host.unsafe_ptr()
+    _ = cta_patch_stats_host.unsafe_ptr()
+    _ = gemv_clocks_host.unsafe_ptr()
+    _ = m4_wire_host.unsafe_ptr()
     _ = nsel_cols_host.unsafe_ptr()
     _ = w8pref_cols_host.unsafe_ptr()
     _ = tok_host.unsafe_ptr()

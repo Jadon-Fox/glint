@@ -513,8 +513,8 @@ int main(int argc, char** argv) {
 
     /* 3. Open Safetensors Pins */
     SafeTensors st_nested, st_int8;
-    const char* nested_pin_path = "/home/workspace/p7-scratch/artifacts/pins/Phi-4-mini-nested-nf8/model.safetensors";
-    const char* int8_pin_path = "/home/workspace/training_orchestrator/artifacts/pins/Phi-4-mini-int8-from-bf16/model.safetensors";
+    const char* nested_pin_path = "/home/workspace/pins/Phi-4-mini-nested-nf8/model.safetensors";
+    const char* int8_pin_path = "/home/workspace/pins/Phi-4-mini-int8-from-bf16/model.safetensors";
 
     if (safetensors_open(&st_nested, nested_pin_path) != 0) {
         fprintf(stderr, "HARD_BLOCK: failed to open nested-nf8 pin %s\n", nested_pin_path);
@@ -1066,9 +1066,9 @@ int main(int argc, char** argv) {
             for (int l = 0; l < N_LAYERS; l++) metrics[3].per_layer_stall_ms[l] = s_stats.per_layer_stall_ms[l];
         }
 
+        p7_plug_streamer_reset_stats(streamer);
         cudaEventRecord(ev0, compute_stream);
         for (int step = 0; step < DECODE_STEPS; step++) {
-            p7_plug_streamer_reset_stats(streamer);
             p7_plug_streamer_start(streamer);
             embed_lookup_kernel<<<dim3((HIDDEN_DIM + 255) / 256, 1), 256, 0, compute_stream>>>(
                 d_tokens + n_tokens - 1, shared.d_embed_tokens, d_x, d_x_bf16, 1, HIDDEN_DIM);

@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include "glint_hanid_prior_v1.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,8 +55,11 @@ int glint_plug_streamer_acquire(GlintPlugStreamer *s, int layer, const uint8_t *
  */
 int glint_plug_streamer_release(GlintPlugStreamer *s, int layer);
 
-/* Retrieve measured stats: total stall time, per-layer stall, total bytes. */
+/* Retrieve measured stats: total bytes (event timing disabled on hotpath -> 0 %globaltimer overhead). */
 int glint_plug_streamer_get_stats(GlintPlugStreamer *s, GlintStreamerStats *stats);
+
+/* Emit verified 64-byte Schema M4 CausalBitLedgerRecord64 receipt (glint--ring2-plug-dma-streamer = 0x98135907). */
+int glint_plug_streamer_get_m4_ledger(GlintPlugStreamer *s, CausalBitLedgerRecord64 *out_ledger);
 
 /* Reset recorded stats and synchronize streams between passes. */
 void glint_plug_streamer_reset_stats(GlintPlugStreamer *s);
@@ -70,6 +74,7 @@ typedef GlintStreamerStats P7StreamerStats;
 #define p7_plug_streamer_acquire glint_plug_streamer_acquire
 #define p7_plug_streamer_release glint_plug_streamer_release
 #define p7_plug_streamer_get_stats glint_plug_streamer_get_stats
+#define p7_plug_streamer_get_m4_ledger glint_plug_streamer_get_m4_ledger
 #define p7_plug_streamer_reset_stats glint_plug_streamer_reset_stats
 
 #ifdef __cplusplus

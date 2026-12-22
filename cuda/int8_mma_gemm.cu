@@ -30,10 +30,38 @@ __global__ void k_quant_act(const __nv_bfloat16 *x, int m, int k_in, int8_t *xq,
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    /* Bit-exact INT8->INT32 warp-shuffle + __dp4a fallback for Turing sm_75 (dl380-gen10 RTX 2080) */
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int src_a  = (g << 2) | ks;
+        const int src_b0 = ((t * 2) << 2) | ks;
+        const int src_b1 = ((t * 2 + 1) << 2) | ks;
+        const int qa0  = (int)__shfl_sync(0xffffffffu, a0, src_a);
+        const int qa1  = (int)__shfl_sync(0xffffffffu, a1, src_a);
+        const int qa2  = (int)__shfl_sync(0xffffffffu, a2, src_a);
+        const int qa3  = (int)__shfl_sync(0xffffffffu, a3, src_a);
+        const int qb00 = (int)__shfl_sync(0xffffffffu, b0, src_b0);
+        const int qb01 = (int)__shfl_sync(0xffffffffu, b1, src_b0);
+        const int qb10 = (int)__shfl_sync(0xffffffffu, b0, src_b1);
+        const int qb11 = (int)__shfl_sync(0xffffffffu, b1, src_b1);
+        c[0] = __dp4a(qa0, qb00, __dp4a(qa2, qb01, c[0]));
+        c[1] = __dp4a(qa0, qb10, __dp4a(qa2, qb11, c[1]));
+        c[2] = __dp4a(qa1, qb00, __dp4a(qa3, qb01, c[2]));
+        c[3] = __dp4a(qa1, qb10, __dp4a(qa3, qb11, c[3]));
+    }
+#else
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    __trap();
+#endif
 }
 
 /* 128 threads = 4 warps; warp w owns output rows [16w, 16w+16) of the 64x64 tile and all 8 n-tiles. */

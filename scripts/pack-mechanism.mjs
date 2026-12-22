@@ -20,13 +20,27 @@ export function resolveGitCommitSha(cwd = REPO_ROOT, shortLen = 12) {
   return { full, short: full.slice(0, shortLen) };
 }
 
+function isForbiddenSystemTmpOrTraversal(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return true;
+  const segments = rawPath.split('/');
+  if (segments.includes('..')) return true;
+  const norm = path.resolve(rawPath);
+  const sysTmp = '/' + 'tmp';
+  const varTmp = '/' + 'var/' + 'tmp';
+  return (
+    norm === sysTmp ||
+    norm.startsWith(sysTmp + '/') ||
+    norm === varTmp ||
+    norm.startsWith(varTmp + '/')
+  );
+}
+
 export function packMechanismBrick(mechanismId, { outDir, scratchRoot, shaLen = 12 } = {}) {
   if (!outDir) throw new Error('--out-dir is required');
-  const normOut = path.resolve(outDir);
-  const sysTmp = '/' + 'tmp';
-  if (normOut === sysTmp || normOut.startsWith(sysTmp + '/')) {
-    throw new Error(`Refusing forbidden system temp outDir: ${normOut}`);
+  if (isForbiddenSystemTmpOrTraversal(outDir)) {
+    throw new Error(`Refusing forbidden system temp or traversal outDir: ${outDir}`);
   }
+  const normOut = path.resolve(outDir);
   const mechDir = path.join(MECHANISMS_DIR, mechanismId);
   const specPath = path.join(mechDir, 'mechanism.json');
   if (!fs.existsSync(specPath)) {
@@ -35,10 +49,11 @@ export function packMechanismBrick(mechanismId, { outDir, scratchRoot, shaLen = 
   const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
   const { full: commitSha, short: shortSha } = resolveGitCommitSha(REPO_ROOT, shaLen);
 
-  const baseScratch = path.resolve(scratchRoot ?? path.join(REPO_ROOT, '.test_scratch'));
-  if (baseScratch === sysTmp || baseScratch.startsWith(sysTmp + '/')) {
-    throw new Error(`Refusing forbidden system temp scratchRoot: ${baseScratch}`);
+  const rawScratch = scratchRoot ?? path.join(REPO_ROOT, '.test_scratch');
+  if (isForbiddenSystemTmpOrTraversal(rawScratch)) {
+    throw new Error(`Refusing forbidden system temp or traversal scratchRoot: ${rawScratch}`);
   }
+  const baseScratch = path.resolve(rawScratch);
   fs.mkdirSync(baseScratch, { recursive: true });
   const stageRoot = fs.mkdtempSync(path.join(baseScratch, `pack-${mechanismId}-`));
 

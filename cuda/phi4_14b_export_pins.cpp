@@ -2,8 +2,8 @@
 // Targets microsoft/phi-4 (14B BF16, 40 layers x 4 classes = 160 linears, 6 shards) and Phi-4-mini (32 layers).
 // Streams layer-by-layer with 64-byte aligned SafeTensors output so host RAM stays < 1 GiB.
 //
-// Build (dl380-gen10):
-//   g++ -O3 -std=c++20 -march=x86-64-v3 -fopenmp -Iinclude -o phi4_14b_export_pins cuda/phi4_14b_export_pins.cpp
+// Build (dl380-gen10 native Xeon Gold 6240 Cascade Lake):
+//   g++ -O3 -std=c++20 -march=cascadelake -fopenmp -Iinclude -o phi4_14b_export_pins cuda/phi4_14b_export_pins.cpp
 //
 // Contracts (§3.1):
 //   1) phi4_14b_nearest_pin_v1.safetensors:
@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glint_hanid_prior_v1.h"
 #include "safetensors_c.h"
 
 namespace fs = std::filesystem;
@@ -54,7 +55,19 @@ static constexpr float GLINT_PARENT[16] = {
 };
 
 static inline bool is_forbidden_tmp(const std::string& p) {
-    return p == "/tmp" || p.rfind("/tmp/", 0) == 0 || p == "/var/tmp" || p.rfind("/var/tmp/", 0) == 0;
+    if (glint_is_forbidden_tmp_cstr(p.c_str()) != 0) {
+        return true;
+    }
+    std::error_code ec;
+    const std::string ns = fs::path(p).lexically_normal().string();
+    if (glint_is_forbidden_tmp_cstr(ns.c_str()) != 0) {
+        return true;
+    }
+    const fs::path abs_p = fs::weakly_canonical(fs::path(p), ec);
+    if (!ec && glint_is_forbidden_tmp_cstr(abs_p.string().c_str()) != 0) {
+        return true;
+    }
+    return false;
 }
 
 static inline float bf16_to_f32(uint16_t b) {
@@ -180,8 +193,18 @@ static bool write_safetensors_header(FILE* fp, const std::string& meta_json_kv, 
     const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
     if (std::fwrite(&hdr_len, sizeof(uint64_t), 1, fp) != 1) return false;
     if (std::fwrite(hdr_str.data(), 1, hdr_str.size(), fp) != hdr_str.size()) return false;
-    total_payload_bytes = plan.empty() ? 0ULL : align64(plan.back().end);
+    total_payload_bytes = plan.empty() ? 0ULL : plan.back().end;
     return true;
+}
+
+static bool verify_safetensors_contiguous(const SafeTensors& st) {
+    if (st.n_entries <= 0) return false;
+    if (st.entries[0].begin != 0ULL) return false;
+    for (int i = 1; i < st.n_entries; ++i) {
+        if (st.entries[i].begin != st.entries[i - 1].end) return false;
+    }
+    const uint64_t data_len = static_cast<uint64_t>(st.file_size) - 8ULL - st.header_len;
+    return st.entries[st.n_entries - 1].end == data_len;
 }
 
 static bool write_aligned_blob(FILE* fp, uint64_t& written, uint64_t target_begin, const void* data, uint64_t byte_len) {
@@ -415,16 +438,51 @@ static int run_self_test() {
         std::fprintf(stderr, "SELF_TEST_FAIL: unexpected RMSE ratio=%.2f\n", ratio);
         return 2;
     }
-    std::printf("PHI4_EXPORT_PINS_SELF_TEST rmse_hole=%.6f rmse_ri006=%.6f drop=%.2fx PASS=1\n",
-                m.rmse_hole, m.rmse_ri006, ratio);
+
+    // Verify canonical path guard (/tmp, /var/tmp, //tmp, ..) and Schema M4 CausalBitLedgerRecord64 (0xf9381a03)
+    const std::string p_vt = std::string("/") + "var/" + "tmp/x";
+    const std::string p_dt = std::string("//") + "tmp/x";
+    const std::string p_tr = std::string("a/../") + "b";
+    if (!is_forbidden_tmp(p_vt) || !is_forbidden_tmp(p_dt) || !is_forbidden_tmp(p_tr)) {
+        std::fprintf(stderr, "SELF_TEST_FAIL: path validator failed\n");
+        return 2;
+    }
+    glint::m4_cpu::Stride64ClockAccumulator clk;
+    clk.begin_step();
+    const uint64_t active_clk = clk.finish();
+    CausalBitLedgerRecord64 m4{};
+    m4.overhead_structural_bits     = (amax.size() + s_row.size() + col_l2.size()) * sizeof(float) * 8ULL;
+    m4.payload_useful_bits_moved    = w_bf16.size() * sizeof(uint16_t) * 8ULL;
+    m4.physical_line_or_sector_bits = glint_m4_count_cpu_64b_lines(w_bf16.data(), w_bf16.size() * 2u) * 512ULL;
+    m4.speculative_or_pruned_bits   = 0ULL;
+    m4.committed_bits_generated     = (hole_rm.size() + kmaj.size()) * 8ULL;
+    m4.active_clocks_delta          = active_clk;
+    m4.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECH_FOLD_ENCODE_STR);
+    m4.stage_gate_id                = 80u;
+    m4.route_polarity_code          = GLINT_M4_POLARITY_POS;
+    m4.clock_and_plane_flags        = clk.plane_flags();
+    m4.atms_pruned_branch_count     = 0u;
+    uint8_t wire64[64]{};
+    CausalBitLedgerRecord64 m4_dec{};
+    if (glint_causal_bit_ledger_encode_le(&m4, wire64) != GLINT_PRIOR_OK ||
+        glint_causal_bit_ledger_decode_le(wire64, 64u, &m4_dec) != GLINT_PRIOR_OK ||
+        m4_dec.mechanism_id_hash32 != GLINT_M4_HASH_FOLD_ENCODE) {
+        std::fprintf(stderr, "SELF_TEST_FAIL: M4 fold-encode-cells ledger encode/decode failed\n");
+        return 2;
+    }
+
+    std::printf("PHI4_EXPORT_PINS_SELF_TEST rmse_hole=%.6f rmse_ri006=%.6f drop=%.2fx m4_crc32c=0x%08x PASS=1\n",
+                m.rmse_hole, m.rmse_ri006, ratio, m4_dec.record_crc32c);
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/home/jfox/models/phi-4";
-    std::string out_dir = "/home/jfox/glint_wave3_stage/wave3b";
+    const char* env_model = std::getenv("GLINT_MODEL_DIR");
+    const char* env_out   = std::getenv("GLINT_OUT_DIR");
+    std::string model_dir = env_model ? env_model : "";
+    std::string out_dir   = env_out ? env_out : "";
     int n_layers = 40;
     bool self_test = false;
 
@@ -447,8 +505,13 @@ int main(int argc, char** argv) {
         return run_self_test();
     }
 
-    if (is_forbidden_tmp(out_dir)) {
-        std::fprintf(stderr, "ERROR: Rule 06/S83 forbids /tmp or /var/tmp out_dir: %s\n", out_dir.c_str());
+    if (model_dir.empty() || out_dir.empty()) {
+        std::fprintf(stderr, "ERROR: explicit --model-dir and --out-dir (or GLINT_MODEL_DIR / GLINT_OUT_DIR) are required\n");
+        return 2;
+    }
+    if (is_forbidden_tmp(out_dir) || is_forbidden_tmp(model_dir)) {
+        std::fprintf(stderr, "ERROR: Rule 06/S83 forbids system-temp or '..' traversal paths: model=%s out=%s\n",
+                     model_dir.c_str(), out_dir.c_str());
         return 2;
     }
 
@@ -512,22 +575,17 @@ int main(int argc, char** argv) {
     for (const auto& sp : specs) {
         const uint64_t len_u8 = static_cast<uint64_t>(sp.N_out) * static_cast<uint64_t>(sp.K_in / 2);
         const uint64_t len_amax = (static_cast<uint64_t>(sp.N_out) * static_cast<uint64_t>(sp.K_in) / 64ULL) * sizeof(float);
-        off1 = align64(off1);
         plan_pin1.push_back({sp.weight_key, "U8", {sp.N_out, sp.K_in / 2}, len_u8, off1, off1 + len_u8});
         off1 += len_u8;
-        off1 = align64(off1);
         plan_pin1.push_back({sp.weight_key + ".absmax", "F32", {static_cast<int64_t>(sp.N_out) * sp.K_in / 64}, len_amax, off1, off1 + len_amax});
         off1 += len_amax;
 
         const uint64_t len_sr = static_cast<uint64_t>(sp.N_out) * sizeof(float);
         const uint64_t len_cl = static_cast<uint64_t>(sp.K_in) * sizeof(float);
-        off2 = align64(off2);
         plan_pin2.push_back({sp.weight_key + ".ri006_kmajor", "U8", {sp.K_in, sp.N_out / 2}, len_u8, off2, off2 + len_u8});
         off2 += len_u8;
-        off2 = align64(off2);
         plan_pin2.push_back({sp.weight_key + ".ri006_s_row", "F32", {sp.N_out}, len_sr, off2, off2 + len_sr});
         off2 += len_sr;
-        off2 = align64(off2);
         plan_pin2.push_back({sp.weight_key + ".ri006_col_l2", "F32", {sp.K_in}, len_cl, off2, off2 + len_cl});
         off2 += len_cl;
     }
@@ -561,14 +619,18 @@ int main(int argc, char** argv) {
 
     uint64_t written1 = 0, written2 = 0;
     uint64_t sum_slab_bytes = 0, sum_pin1_bytes = 0;
+    uint64_t sum_m4_1_bits = 0, sum_m4_2_bits = 0, sum_m4_3_bits = 0, sum_m4_5_bits = 0;
     double sum_rmse_hole = 0.0, sum_rmse_ri006 = 0.0;
+    glint::m4_cpu::Stride64ClockAccumulator m4_clk;
 
     std::vector<uint8_t> hole_rm, kmaj;
     std::vector<float> amax, s_row, col_l2;
 
     for (size_t i = 0; i < specs.size(); ++i) {
+        m4_clk.begin_step();
         const auto& sp = specs[i];
         const auto* w_bf16 = static_cast<const uint16_t*>(sp.bf16_entry->data);
+        const size_t bf16_bytes = static_cast<size_t>(sp.N_out) * static_cast<size_t>(sp.K_in) * sizeof(uint16_t);
         LinearMetrics lm = encode_linear_bf16(w_bf16, sp.N_out, sp.K_in, hole_rm, amax, kmaj, s_row, col_l2);
 
         const auto& t1a = plan_pin1[i * 2 + 0];
@@ -576,6 +638,11 @@ int main(int argc, char** argv) {
         const auto& t2a = plan_pin2[i * 3 + 0];
         const auto& t2b = plan_pin2[i * 3 + 1];
         const auto& t2c = plan_pin2[i * 3 + 2];
+
+        sum_m4_1_bits += (t1b.byte_len + t2b.byte_len + t2c.byte_len) * 8ULL;
+        sum_m4_2_bits += static_cast<uint64_t>(bf16_bytes) * 8ULL;
+        sum_m4_3_bits += glint_m4_count_cpu_64b_lines(w_bf16, bf16_bytes) * 512ULL;
+        sum_m4_5_bits += (t1a.byte_len + t2a.byte_len) * 8ULL;
 
         if (!write_aligned_blob(fp1, written1, t1a.begin, hole_rm.data(), t1a.byte_len) ||
             !write_aligned_blob(fp1, written1, t1b.begin, amax.data(), t1b.byte_len) ||
@@ -623,29 +690,59 @@ int main(int argc, char** argv) {
     tsv.close();
     bf16_shards.close_all();
 
-    // Round-trip verification via safetensors_c.h
+    // Round-trip & zero-hole contiguity verification via safetensors_c.h
     SafeTensors v1{}, v2{};
-    if (safetensors_open(&v1, p1_path.c_str()) != 0 || v1.n_entries != static_cast<int>(specs.size() * 2)) {
-        std::fprintf(stderr, "ERROR: round-trip verify failed on %s (entries=%d)\n", p1_path.c_str(), v1.n_entries);
+    if (safetensors_open(&v1, p1_path.c_str()) != 0 ||
+        v1.n_entries != static_cast<int>(specs.size() * 2) ||
+        !verify_safetensors_contiguous(v1)) {
+        std::fprintf(stderr, "ERROR: round-trip or contiguity verify failed on %s (entries=%d)\n", p1_path.c_str(), v1.n_entries);
         safetensors_close(&v1);
         return 7;
     }
-    if (safetensors_open(&v2, p2_path.c_str()) != 0 || v2.n_entries != static_cast<int>(specs.size() * 3)) {
-        std::fprintf(stderr, "ERROR: round-trip verify failed on %s (entries=%d)\n", p2_path.c_str(), v2.n_entries);
+    if (safetensors_open(&v2, p2_path.c_str()) != 0 ||
+        v2.n_entries != static_cast<int>(specs.size() * 3) ||
+        !verify_safetensors_contiguous(v2)) {
+        std::fprintf(stderr, "ERROR: round-trip or contiguity verify failed on %s (entries=%d)\n", p2_path.c_str(), v2.n_entries);
         safetensors_close(&v1);
         safetensors_close(&v2);
         return 7;
     }
+    const uint64_t hdr_overhead_bits = (8ULL + v1.header_len + 8ULL + v2.header_len) * 8ULL;
     safetensors_close(&v1);
     safetensors_close(&v2);
 
+    CausalBitLedgerRecord64 export_m4{};
+    export_m4.overhead_structural_bits     = sum_m4_1_bits + hdr_overhead_bits;
+    export_m4.payload_useful_bits_moved    = sum_m4_2_bits;
+    export_m4.physical_line_or_sector_bits = sum_m4_3_bits;
+    export_m4.speculative_or_pruned_bits   = 0ULL;
+    export_m4.committed_bits_generated     = sum_m4_5_bits;
+    export_m4.active_clocks_delta          = m4_clk.finish();
+    export_m4.mechanism_id_hash32          = glint_fnv1a32_cstr(GLINT_M4_MECH_FOLD_ENCODE_STR);
+    export_m4.stage_gate_id                = 80u;
+    export_m4.route_polarity_code          = GLINT_M4_POLARITY_POS;
+    export_m4.clock_and_plane_flags        = m4_clk.plane_flags(GLINT_M4_FLAG_COW_ZERO_BASE_COPY);
+    export_m4.atms_pruned_branch_count     = 0u;
+    uint8_t raw_m4[64]{};
+    if (glint_causal_bit_ledger_encode_le(&export_m4, raw_m4) != GLINT_PRIOR_OK ||
+        glint_causal_bit_ledger_decode_le(raw_m4, 64u, &export_m4) != GLINT_PRIOR_OK) {
+        std::fprintf(stderr, "ERROR: Schema M4 CausalBitLedgerRecord64 validation failed\n");
+        return 8;
+    }
+    {
+        std::ofstream m4f(out_dir + "/phi4_export_pins_m4.bin", std::ios::binary | std::ios::trunc);
+        m4f.write(reinterpret_cast<const char*>(raw_m4), 64);
+    }
+
     const double mean_h = sum_rmse_hole / static_cast<double>(specs.size());
     const double mean_r = sum_rmse_ri006 / static_cast<double>(specs.size());
-    std::printf("PIN_EXPORT_14B_DONE linears=%zu pin1_bytes=%llu ri006_slab_bytes=%llu mean_rmse_hole=%.8f mean_rmse_ri006=%.8f rmse_drop=%.4fx pin1=%s pin2=%s\n",
+    std::printf("PIN_EXPORT_14B_DONE linears=%zu pin1_bytes=%llu ri006_slab_bytes=%llu mean_rmse_hole=%.8f mean_rmse_ri006=%.8f rmse_drop=%.4fx m4_crc32c=0x%08x m4_clocks=%llu pin1=%s pin2=%s\n",
                 specs.size(),
                 static_cast<unsigned long long>(sum_pin1_bytes),
                 static_cast<unsigned long long>(sum_slab_bytes),
                 mean_h, mean_r, mean_h / std::max(1e-12, mean_r),
+                export_m4.record_crc32c,
+                static_cast<unsigned long long>(export_m4.active_clocks_delta),
                 p1_path.c_str(), p2_path.c_str());
     return 0;
 }

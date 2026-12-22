@@ -30,7 +30,21 @@ comptime GLINT_PRIOR_FLAGS_VALID_MASK = UInt32(0x3)
 # Schema M4 64-Byte CausalBitLedgerRecord64 Constants
 comptime GLINT_M4_RECORD_BYTES = 64
 comptime GLINT_M4_CRC_COVERED_BYTES = 60
+comptime GLINT_M4_SCHEMA_STR = "schema-m4-causal-bit-ledger-64b/1"
 comptime GLINT_M4_MECHANISM_ID_STR = "glint--binary-hanid-prior-reader"
+comptime GLINT_M4_MECH_FOLD_ENCODE_STR = "glint--fold-encode-cells"
+comptime GLINT_M4_MECH_HTILE_UNFOLD_STR = "glint--htile-unfold-mma"
+comptime GLINT_M4_MECH_COND_PLUG_STR = "glint--conditional-plug-refinement"
+comptime GLINT_M4_MECH_RING2_DMA_STR = "glint--ring2-plug-dma-streamer"
+comptime GLINT_M4_MECH_BF16_TEACHER_STR = "glint--bf16-teacher-costate"
+
+comptime GLINT_M4_HASH_PRIOR_READER = UInt32(0x9914a002)
+comptime GLINT_M4_HASH_FOLD_ENCODE = UInt32(0xf9381a03)
+comptime GLINT_M4_HASH_HTILE_UNFOLD = UInt32(0x1f1e34ea)
+comptime GLINT_M4_HASH_COND_PLUG = UInt32(0xd6a7e010)
+comptime GLINT_M4_HASH_RING2_DMA = UInt32(0x98135907)
+comptime GLINT_M4_HASH_BF16_TEACHER = UInt32(0x2ae66833)
+
 comptime GLINT_M4_FNV1A32_OFFSET_BASIS = UInt32(0x811C9DC5)
 comptime GLINT_M4_FNV1A32_PRIME = UInt32(0x01000193)
 
@@ -142,6 +156,71 @@ def _is_valid_m4_polarity(pol: Int8) -> Bool:
     )
 
 
+def format_hex_u32(v: UInt32) -> String:
+    var hex_digits = "0123456789abcdef".as_bytes()
+    var out = String("0x")
+    for shift_idx in range(8):
+        var sh = UInt32((7 - shift_idx) * 4)
+        var nib = Int((v >> sh) & UInt32(0xF))
+        out += String(unsafe_from_utf8=hex_digits[nib : nib + 1])
+    return out^
+
+
+def is_forbidden_glint_path(path: String) -> Bool:
+    var bs = path.as_bytes()
+    var n = len(bs)
+    if n == 0:
+        return True
+    var is_abs = bs[0] == UInt8(47)  # '/'
+    var norm_seg_idx = 0
+    var seg0_is_var = False
+    var i = 0
+    while i < n:
+        while i < n and bs[i] == UInt8(47):
+            i += 1
+        if i >= n:
+            break
+        var start = i
+        while i < n and bs[i] != UInt8(47):
+            i += 1
+        var slen = i - start
+        if slen == 1 and bs[start] == UInt8(46):  # '.'
+            continue
+        if slen == 2 and bs[start] == UInt8(46) and bs[start + 1] == UInt8(46):  # '..'
+            return True
+        if is_abs:
+            if norm_seg_idx == 0:
+                if slen == 3 and bs[start] == UInt8(116) and bs[start + 1] == UInt8(109) and bs[start + 2] == UInt8(112):
+                    return True
+                if slen == 3 and bs[start] == UInt8(118) and bs[start + 1] == UInt8(97) and bs[start + 2] == UInt8(114):
+                    seg0_is_var = True
+            elif norm_seg_idx == 1 and seg0_is_var:
+                if slen == 3 and bs[start] == UInt8(116) and bs[start + 1] == UInt8(109) and bs[start + 2] == UInt8(112):
+                    return True
+        norm_seg_idx += 1
+    return False
+
+
+def validate_glint_io_path(path: String, label: String = "path") raises:
+    if is_forbidden_glint_path(path):
+        raise Error("Refusing forbidden system-temp or parent-traversal " + label + ": " + path)
+
+
+def validate_m4_record(rec: CausalBitLedgerRecord64) raises:
+    if not rec.mve_not_meter_locked():
+        raise Error("GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING: bit7 MVE_NOT_METER_LOCK must equal 1")
+    if not _is_valid_m4_polarity(rec.route_polarity_code):
+        raise Error("GLINT_M4_ERR_INVALID_POLARITY_CODE: invalid route_polarity_code")
+    if rec.route_polarity_code == GLINT_M4_POLARITY_OPEN_0X07 and (
+        rec.payload_useful_bits_moved != UInt64(0)
+        or rec.speculative_or_pruned_bits != UInt64(0)
+        or rec.committed_bits_generated != UInt64(0)
+    ):
+        raise Error(
+            "GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED: 0x07 OPEN requires M4.2 == 0, M4.4 == 0, and M4.5 == 0"
+        )
+
+
 @fieldwise_init
 struct CausalBitLedgerRecord64(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     var overhead_structural_bits: UInt64
@@ -167,12 +246,7 @@ struct CausalBitLedgerRecord64(Copyable, ImplicitlyCopyable, Movable, TrivialReg
         return (self.clock_and_plane_flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) != UInt8(0)
 
     def to_bytes(self) raises -> List[UInt8]:
-        if not self.mve_not_meter_locked():
-            raise Error("GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING: bit7 MVE_NOT_METER_LOCK must equal 1")
-        if not _is_valid_m4_polarity(self.route_polarity_code):
-            raise Error("GLINT_M4_ERR_INVALID_POLARITY_CODE: invalid route_polarity_code")
-        if self.route_polarity_code == GLINT_M4_POLARITY_OPEN_0X07 and self.committed_bits_generated != UInt64(0):
-            raise Error("GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED: 0x07 OPEN requires 0 committed bits")
+        validate_m4_record(self)
 
         var out = List[UInt8](capacity=64)
         _append_u64_le(out, self.overhead_structural_bits)
@@ -208,20 +282,12 @@ def parse_causal_bit_ledger_record64(raw: Span[UInt8, _], offset: Int = 0) raise
 
     var pol = _read_i8(raw[offset + 54])
     var flags = raw[offset + 55]
-    if (flags & GLINT_M4_FLAG_MVE_NOT_METER_LOCK) == UInt8(0):
-        raise Error("GLINT_M4_ERR_MVE_NOT_METER_LOCK_MISSING: bit7 MVE_NOT_METER_LOCK must equal 1")
-    if not _is_valid_m4_polarity(pol):
-        raise Error("GLINT_M4_ERR_INVALID_POLARITY_CODE: invalid route_polarity_code")
-    var committed = _read_u64_le(raw, offset + 32)
-    if pol == GLINT_M4_POLARITY_OPEN_0X07 and committed != UInt64(0):
-        raise Error("GLINT_M4_ERR_OPEN_0X07_NONZERO_COMMITTED: 0x07 OPEN requires 0 committed bits")
-
-    return CausalBitLedgerRecord64(
+    var rec = CausalBitLedgerRecord64(
         _read_u64_le(raw, offset + 0),
         _read_u64_le(raw, offset + 8),
         _read_u64_le(raw, offset + 16),
         _read_u64_le(raw, offset + 24),
-        committed,
+        _read_u64_le(raw, offset + 32),
         _read_u64_le(raw, offset + 40),
         _read_u32_le(raw, offset + 48),
         _read_u16_le(raw, offset + 52),
@@ -230,6 +296,8 @@ def parse_causal_bit_ledger_record64(raw: Span[UInt8, _], offset: Int = 0) raise
         _read_u32_le(raw, offset + 56),
         expected_crc,
     )
+    validate_m4_record(rec)
+    return rec
 
 
 def parse_causal_bit_ledger_simd64(vec: SIMD[DType.uint8, 64]) raises -> CausalBitLedgerRecord64:
@@ -417,9 +485,7 @@ def parse_hanid_prior_v1_bytes(raw: Span[UInt8, _]) raises -> GlintHanidPriorTab
 
 
 def load_hanid_prior_v1_file(path: String) raises -> GlintHanidPriorTableV1:
-    var sys_tmp = String("/") + String("tmp")
-    if path == sys_tmp or path.startswith(sys_tmp + "/"):
-        raise Error("Refusing forbidden system-temp hanid_prior_v1.bin path: " + path)
+    validate_glint_io_path(path, "hanid_prior_v1.bin path")
     if not Path(path).exists():
         raise Error("hanid_prior_v1.bin does not exist: " + path)
     var f = open(path, "r")

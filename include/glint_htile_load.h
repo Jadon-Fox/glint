@@ -28,7 +28,7 @@ template <typename T>
 GLINT_LOAD_INLINE T glint_x_tile_element(
     const T *x, int row, int rows, int K, int k)
 {
-    return row < rows && k < K ? x[(int64_t)row * K + k] : T(0);
+    return row < rows && k < K ? x[(int64_t)row * K + k] : static_cast<T>(0.0f);
 }
 
 #undef GLINT_LOAD_INLINE
