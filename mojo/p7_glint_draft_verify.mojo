@@ -1,0 +1,3355 @@
+# Project 6 / 7 GLINT Wave 2 Canonical Selective-Interior Draft-Verify Runtime (Regimes 1 & 2)
+# Reconciles CHARGE-GLINT-P6-MASSIVE-SPLIT-DECOMPRESS-2026-12-12 + CHARGE-GLINT-P6-FP-001 in Mojo 1.0 (0 Python hotpath):
+#   1. Parameterized ModelConfig + SplitConfig (Phi-4-mini 3.8B & microsoft/phi-4 14B, multi-shard SafeTensors, tied/untied lm_head).
+#   2. Regime 1 (Resident-Fold + Host-RAM Plug Split) & Regime 2 (Double-Buffered Rolling Host-RAM Fold Ring + Chunked lm_head
+#      over _fold_dma_stream + host-gathered embeddings, enforcing strict attributable_vram_mib <= vram_cap_mib, exit 5 on exceed).
+#   3. Batched Pre-Verify Copy-Engine DMA + Slot Patching (miss_list D2H -> slab pack -> enqueue_copy -> scatter_dma_slab_to_arena ->
+#      resolve_patched_slots_kernel) before apply_corr_hybrid_m, keeping apply_corr_kse strictly for pin_conflicts / bypass_cache /
+#      negative-control gates (0.0-ULP CACHE_BIT_EXACT).
+#   4. Graceful RLIMIT_MEMLOCK handling (auto-fallback to bounded <= 160 MiB pinned staging + regular host memory when needed).
+#   5. First-class Unfold, Regime-2 H2D, Copy-Engine Plug DMA, Pin-Conflict & KV-Velocity JSONL Telemetry + Behavioral Self-Tests.
+
+from std.math import ceildiv, exp, log, sqrt, rsqrt, cos, sin, pow, abs
+from std.sys import argv, exit
+from std.os import getenv
+from std.pathlib import Path
+from std.time import perf_counter_ns
+from std.memory import stack_allocation, bitcast
+from std.atomic import Atomic, Ordering, fence
+from std.gpu import global_idx, thread_idx, block_idx
+from std.gpu.primitives import warp
+from max.gpu.sync import barrier
+from max.gpu.memory import AddressSpace
+from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer, DeviceStream, DeviceEvent
+from p7_forward import bf16r
+from p7_glint_gemv_km import glint_gemv_km_u, gemv_km_combine, GTB
+from p7_select_device import transpose_scales, KS
+from glint.config import (
+    WAYS, EMPTY_CTRL_WORD, DMA_SLAB_BYTES, DMA_MAX_DESCS, V_CHUNK_DEFAULT, STAGED_COPY_CHUNK_BYTES,
+    ModelConfig, SplitConfig, ArenaGeom, LayerPackLayout, ShardSet,
+    compute_attributable_vram_bytes, parse_uint, parse_ints, parse_f64_simple, parse_rlimit_memlock_kib,
+)
+
+comptime NCH = 8
+comptime MAX_K = 20
+comptime BCOL = 8
+comptime KSL_MAX = 512
+comptime SB = 1024
+comptime REF_CTX = 96
+
+@always_inline
+def hash_set_idx(ch: Int, n_sets: Int) -> Int:
+    return Int((UInt32(ch) * UInt32(2654435761)) % UInt32(n_sets))
+
+def transpose_plug[
+    io: ImmOrigin, oo: MutOrigin
+](src: ImmPointer[UInt8, io], dst: MutPointer[UInt8, oo], n: Int32, kdim: Int32):
+    var g = global_idx.x
+    var half = Int(n) // 2
+    if g >= Int(kdim) * half:
+        return
+    var c = g // half
+    var b = g - c * half
+    var r0 = 2 * b
+    var j0 = r0 * Int(kdim) + c
+    var j1 = (r0 + 1) * Int(kdim) + c
+    var n0 = (src[unsafe_offset=j0 >> 1] >> UInt8(4 * (j0 & 1))) & UInt8(15)
+    var n1 = (src[unsafe_offset=j1 >> 1] >> UInt8(4 * (j1 & 1))) & UInt8(15)
+    dst[unsafe_offset=g] = n0 | (n1 << UInt8(4))
+
+def init_u64_buf[o: MutOrigin](buf: MutPointer[UInt64, o], val: UInt64, n: Int32):
+    var i = global_idx.x
+    if i < Int(n):
+        buf[unsafe_offset=i] = val
+
+def init_i32_buf[o: MutOrigin](buf: MutPointer[Int32, o], val: Int32, n: Int32):
+    var i = global_idx.x
+    if i < Int(n):
+        buf[unsafe_offset=i] = val
+
+def embed_gather_m[
+    eo: ImmOrigin, to: ImmOrigin, xo: MutOrigin
+](emb: ImmPointer[BFloat16, eo], tok: ImmPointer[Int32, to], x: MutPointer[Float32, xo], h_dim: Int32, m: Int32):
+    var i = global_idx.x
+    var hh = Int(h_dim)
+    if i >= Int(m) * hh:
+        return
+    var col = i // hh
+    var d = i % hh
+    x[unsafe_offset=i] = emb[unsafe_offset=Int(tok[unsafe_offset=col]) * hh + d].cast[DType.float32]()
+
+def bf16_to_f32_m[
+    eo: ImmOrigin, xo: MutOrigin
+](src: ImmPointer[BFloat16, eo], x: MutPointer[Float32, xo], n_elems: Int32):
+    var i = global_idx.x
+    if i < Int(n_elems):
+        x[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+
+def rms_norm_block_m[
+    xo: ImmOrigin, wo: ImmOrigin, oo: MutOrigin
+](x: ImmPointer[Float32, xo], w: ImmPointer[BFloat16, wo], dst: MutPointer[BFloat16, oo], h_dim: Int32, eps: Float32):
+    var col = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var hh = Int(h_dim)
+    var base = col * hh
+    var red = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var ss = Float32(0)
+    for i in range(tid, hh, 256):
+        var v = x[unsafe_offset=base + i]
+        ss += v * v
+    red[unsafe_offset=tid] = ss
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            red[unsafe_offset=tid] = red[unsafe_offset=tid] + red[unsafe_offset=tid + off]
+        barrier()
+    var rs = rsqrt(red[unsafe_offset=0] / Float32(hh) + eps)
+    for i in range(tid, hh, 256):
+        var n = bf16r(x[unsafe_offset=base + i] * rs)
+        dst[unsafe_offset=base + i] = (n * w[unsafe_offset=i].cast[DType.float32]()).cast[DType.bfloat16]()
+
+def rope_m[
+    io: ImmOrigin, co: ImmOrigin, so: ImmOrigin, oo: MutOrigin
+](
+    qkv: ImmPointer[Float32, io],
+    cst: ImmPointer[Float32, co],
+    snt: ImmPointer[Float32, so],
+    dst: MutPointer[Float32, oo],
+    qkv_dim: Int32, nq: Int32, nkv: Int32, hd: Int32, rot_dim: Int32,
+    q_base: Int32, m: Int32,
+):
+    var idx = global_idx.x
+    var qd = Int(qkv_dim)
+    if idx >= Int(m) * qd:
+        return
+    var hdd = Int(hd)
+    var rd = Int(rot_dim)
+    var nq_i = Int(nq)
+    var nkv_i = Int(nkv)
+    var d = idx % hdd
+    var head = (idx // hdd) % (nq_i + 2 * nkv_i)
+    var col = idx // qd
+    var base = col * qd + head * hdd
+    if head >= nq_i + nkv_i or d >= rd:
+        dst[unsafe_offset=idx] = bf16r(qkv[unsafe_offset=idx])
+        return
+    var half_r = rd // 2
+    var i = d % half_r
+    var q = Int(q_base) + col
+    var cs = cst[unsafe_offset=q * half_r + i]
+    var sn = snt[unsafe_offset=q * half_r + i]
+    if d < half_r:
+        var x0 = bf16r(qkv[unsafe_offset=base + d])
+        var x1 = bf16r(qkv[unsafe_offset=base + d + half_r])
+        dst[unsafe_offset=idx] = bf16r(bf16r(x0 * cs) - bf16r(x1 * sn))
+    else:
+        var x0 = bf16r(qkv[unsafe_offset=base + d - half_r])
+        var x1 = bf16r(qkv[unsafe_offset=base + d])
+        dst[unsafe_offset=idx] = bf16r(bf16r(x1 * cs) + bf16r(x0 * sn))
+
+def kv_write_m[
+    ro: ImmOrigin, ko: MutOrigin, vo: MutOrigin
+](
+    rotated: ImmPointer[Float32, ro],
+    cache_k: MutPointer[Float32, ko],
+    cache_v: MutPointer[Float32, vo],
+    qkv_dim: Int32, nq: Int32, nkv: Int32, hd: Int32,
+    q_base: Int32, m: Int32,
+):
+    var idx = global_idx.x
+    var stride = Int(nkv) * Int(hd)
+    if idx >= Int(m) * stride:
+        return
+    var col = idx // stride
+    var i = idx - col * stride
+    var dst = (Int(q_base) + col) * stride + i
+    var src = col * Int(qkv_dim)
+    var q_off = Int(nq) * Int(hd)
+    cache_k[unsafe_offset=dst] = rotated[unsafe_offset=src + q_off + i]
+    cache_v[unsafe_offset=dst] = rotated[unsafe_offset=src + q_off + stride + i]
+
+def attention_split_partial_m[
+    ro: ImmOrigin, ko: ImmOrigin, vo: ImmOrigin, mo: MutOrigin, do: MutOrigin, ao: MutOrigin
+](
+    rotated: ImmPointer[Float32, ro],
+    cache_k: ImmPointer[Float32, ko],
+    cache_v: ImmPointer[Float32, vo],
+    pm: MutPointer[Float32, mo],
+    pd: MutPointer[Float32, do],
+    pacc: MutPointer[Float32, ao],
+    qkv_dim: Int32, nq: Int32, nkv: Int32, hd: Int32, gqa_group: Int32,
+    q_base: Int32,
+):
+    var c = Int(block_idx.x)
+    var hq = Int(block_idx.y)
+    var col = Int(block_idx.z)
+    var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var w = tid >> 5
+    var hkv = hq // Int(gqa_group)
+    var nq_i = Int(nq)
+    var nkv_i = Int(nkv)
+    var hdd = Int(hd)
+    var npos = Int(q_base) + col + 1
+    var ch = (npos + NCH - 1) // NCH
+    var lo = c * ch
+    var hi = lo + ch
+    if hi > npos:
+        hi = npos
+    var isc = Float32(1) / sqrt(Float32(hdd))
+    var rbase = col * Int(qkv_dim) + hq * hdd + lane * 4
+    var q0 = rotated[unsafe_offset=rbase] * isc
+    var q1 = rotated[unsafe_offset=rbase + 1] * isc
+    var q2 = rotated[unsafe_offset=rbase + 2] * isc
+    var q3 = rotated[unsafe_offset=rbase + 3] * isc
+    var m_val = Float32(-1e30)
+    var dsum = Float32(0)
+    var a0 = Float32(0)
+    var a1 = Float32(0)
+    var a2 = Float32(0)
+    var a3 = Float32(0)
+    for tk in range(lo + w, hi, 4):
+        var base = (tk * nkv_i + hkv) * hdd + lane * 4
+        var part = q0 * cache_k[unsafe_offset=base] + q1 * cache_k[unsafe_offset=base + 1] + q2 * cache_k[unsafe_offset=base + 2] + q3 * cache_k[unsafe_offset=base + 3]
+        var score = warp.sum(part)
+        var mn = score if score > m_val else m_val
+        var alpha = exp(m_val - mn)
+        var beta = exp(score - mn)
+        dsum = dsum * alpha + beta
+        m_val = mn
+        var bw = bf16r(beta)
+        a0 = a0 * alpha + bw * cache_v[unsafe_offset=base]
+        a1 = a1 * alpha + bw * cache_v[unsafe_offset=base + 1]
+        a2 = a2 * alpha + bw * cache_v[unsafe_offset=base + 2]
+        a3 = a3 * alpha + bw * cache_v[unsafe_offset=base + 3]
+    var sm = stack_allocation[4, Float32, address_space=AddressSpace.SHARED]()
+    var sd = stack_allocation[4, Float32, address_space=AddressSpace.SHARED]()
+    var sa = stack_allocation[512, Float32, address_space=AddressSpace.SHARED]()
+    if lane == 0:
+        sm[unsafe_offset=w] = m_val
+        sd[unsafe_offset=w] = dsum
+    sa[unsafe_offset=w * hdd + lane * 4] = a0
+    sa[unsafe_offset=w * hdd + lane * 4 + 1] = a1
+    sa[unsafe_offset=w * hdd + lane * 4 + 2] = a2
+    sa[unsafe_offset=w * hdd + lane * 4 + 3] = a3
+    barrier()
+    var mm = sm[unsafe_offset=0]
+    for j in range(1, 4):
+        var v = sm[unsafe_offset=j]
+        if v > mm:
+            mm = v
+    var dd = Float32(0)
+    var aa = Float32(0)
+    for j in range(4):
+        var f = exp(sm[unsafe_offset=j] - mm)
+        dd += sd[unsafe_offset=j] * f
+        aa += sa[unsafe_offset=j * hdd + tid] * f
+    var slot = (col * nq_i + hq) * NCH + c
+    pacc[unsafe_offset=slot * hdd + tid] = aa
+    if tid == 0:
+        pm[unsafe_offset=slot] = mm
+        pd[unsafe_offset=slot] = dd
+
+def attention_split_combine_m[
+    mo: ImmOrigin, do: ImmOrigin, ao: ImmOrigin, so: MutOrigin, bo: MutOrigin
+](
+    pm: ImmPointer[Float32, mo],
+    pd: ImmPointer[Float32, do],
+    pacc: ImmPointer[Float32, ao],
+    dst: MutPointer[Float32, so],
+    out_bf16: MutPointer[BFloat16, bo],
+    nq: Int32, hd: Int32,
+):
+    var hq = Int(block_idx.x)
+    var col = Int(block_idx.y)
+    var d = Int(thread_idx.x)
+    var nq_i = Int(nq)
+    var hdd = Int(hd)
+    var sbase = (col * nq_i + hq) * NCH
+    var mm = pm[unsafe_offset=sbase]
+    for j in range(1, NCH):
+        var v = pm[unsafe_offset=sbase + j]
+        if v > mm:
+            mm = v
+    var dd = Float32(0)
+    var aa = Float32(0)
+    for j in range(NCH):
+        var f = exp(pm[unsafe_offset=sbase + j] - mm)
+        dd += pd[unsafe_offset=sbase + j] * f
+        aa += pacc[unsafe_offset=(sbase + j) * hdd + d] * f
+    var o = aa / dd if dd > Float32(0) else Float32(0)
+    var obase = (col * nq_i + hq) * hdd + d
+    dst[unsafe_offset=obase] = o
+    out_bf16[unsafe_offset=obase] = o.cast[DType.bfloat16]()
+
+def residual_add_m[
+    ro: ImmOrigin, xo: MutOrigin
+](res: ImmPointer[Float32, ro], x: MutPointer[Float32, xo], h_dim: Int32, m: Int32):
+    var i = global_idx.x
+    if i >= Int(m) * Int(h_dim):
+        return
+    x[unsafe_offset=i] = bf16r(x[unsafe_offset=i] + bf16r(res[unsafe_offset=i]))
+
+def swiglu_m[
+    go: ImmOrigin, fo: MutOrigin, bo: MutOrigin
+](gu: ImmPointer[Float32, go], dst: MutPointer[Float32, fo], dstb: MutPointer[BFloat16, bo], inter_dim: Int32, m: Int32):
+    var idx = global_idx.x
+    var ii = Int(inter_dim)
+    if idx >= Int(m) * ii:
+        return
+    var col = idx // ii
+    var i = idx - col * ii
+    var g = bf16r(gu[unsafe_offset=col * 2 * ii + i])
+    var u = bf16r(gu[unsafe_offset=col * 2 * ii + ii + i])
+    var silu = bf16r(g / (Float32(1) + exp(-g)))
+    var val = bf16r(silu * u)
+    dst[unsafe_offset=idx] = val
+    dstb[unsafe_offset=idx] = val.cast[DType.bfloat16]()
+
+def glint_gemv_km_m[
+    ho: ImmOrigin, so: ImmOrigin, to: ImmOrigin, xo: ImmOrigin, po: MutOrigin
+](
+    hole_k: ImmPointer[UInt32, ho],
+    scales_k: ImmPointer[Float32, so],
+    parent16: ImmPointer[Float32, to],
+    x: ImmPointer[BFloat16, xo],
+    part: MutPointer[Float32, po],
+    n: Int32, kdim: Int32, ksg: Int32, m: Int32,
+):
+    var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var nn = Int(n)
+    var kk = Int(kdim)
+    var nw = nn // 8
+    var w = Int(block_idx.x) * GTB + tid
+    var kslice = kk // Int(ksg)
+    var s = Int(block_idx.y)
+    var c0 = s * kslice
+    var col0 = Int(block_idx.z) * BCOL
+    var mm = Int(m)
+    var tabr = stack_allocation[512, Float32, address_space=AddressSpace.SHARED]()
+    var xs = stack_allocation[BCOL * KSL_MAX, Float32, address_space=AddressSpace.SHARED]()
+    for i in range(tid, 512, GTB):
+        tabr[unsafe_offset=i] = parent16[unsafe_offset=i // 32]
+    comptime for col in range(BCOL):
+        var gcol = col0 + col
+        if gcol < mm:
+            for i in range(tid, kslice, GTB):
+                xs[unsafe_offset=col * KSL_MAX + i] = x[unsafe_offset=gcol * kk + c0 + i].cast[DType.float32]()
+        else:
+            for i in range(tid, kslice, GTB):
+                xs[unsafe_offset=col * KSL_MAX + i] = Float32(0)
+    barrier()
+    if w >= nw:
+        return
+    var acc = SIMD[DType.float32, 64](0)
+    for cb in range(c0 // 64, (c0 + kslice) // 64):
+        var sb = cb * nn + 8 * w
+        var sc = SIMD[DType.float32, 8](0)
+        comptime for j in range(8):
+            sc[j] = scales_k[unsafe_offset=sb + j]
+        for cc in range(64):
+            var c = cb * 64 + cc
+            var word = hole_k[unsafe_offset=c * nw + w]
+            var xoff = c - c0
+            var xv = SIMD[DType.float32, BCOL](0)
+            comptime for col in range(BCOL):
+                xv[col] = xs[unsafe_offset=col * KSL_MAX + xoff]
+            comptime for j in range(8):
+                var ws = tabr[unsafe_offset=Int((word >> UInt32(4 * j)) & UInt32(15)) * 32 + lane] * sc[j]
+                comptime for col in range(BCOL):
+                    acc[col * 8 + j] += ws * xv[col]
+    var stride_col = Int(ksg) * nn
+    comptime for col in range(BCOL):
+        var gcol = col0 + col
+        if gcol < mm:
+            var ob = gcol * stride_col + s * nn + 8 * w
+            comptime for j in range(8):
+                part[unsafe_offset=ob + j] = acc[col * 8 + j]
+
+def gemv_km_combine_m[
+    po: ImmOrigin, yo: MutOrigin
+](part: ImmPointer[Float32, po], y: MutPointer[Float32, yo], n: Int32, ksg: Int32):
+    var r = Int(global_idx.x)
+    var nn = Int(n)
+    if r >= nn:
+        return
+    var col = Int(block_idx.y)
+    var base = col * Int(ksg) * nn
+    var acc = part[unsafe_offset=base + r]
+    for s in range(1, Int(ksg)):
+        acc = acc + part[unsafe_offset=base + s * nn + r]
+    y[unsafe_offset=col * nn + r] = acc
+
+# Multi-chunk Draft-0 non-resident miss recorder (covers up to 24 * 1024 = 24,576 channels, including 14B down_proj 17,920).
+def record_draft0_misses_kernel[
+    xo: ImmOrigin, lo: ImmOrigin, co: ImmOrigin, mo: MutOrigin, no: MutOrigin
+](
+    x: ImmPointer[BFloat16, xo],
+    col_l2: ImmPointer[Float32, lo],
+    slot_ctrl: ImmPointer[UInt64, co],
+    d0_miss_out: MutPointer[Int32, mo],
+    d0_miss_cnt: MutPointer[Int32, no],
+    kdim: Int32, nsel: Int32, ctrl_base: Int32, n_sets: Int32, lin_id: Int32, d0_cap: Int32,
+):
+    var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var wid = tid >> 5
+    var kk = Int(kdim)
+    var per = (kk + SB - 1) // SB
+    var lo_i = tid * per
+    var hi_i = lo_i + per
+    if hi_i > kk:
+        hi_i = kk
+
+    var k0 = SIMD[DType.int32, 8](-1)
+    var k1 = SIMD[DType.int32, 8](-1)
+    var k2 = SIMD[DType.int32, 8](-1)
+    comptime for j in range(8):
+        var ch0 = lo_i + j
+        if ch0 < hi_i:
+            var sc0 = abs(x[unsafe_offset=ch0].cast[DType.float32]()) * col_l2[unsafe_offset=ch0]
+            k0[j] = Int32(Int(bitcast[DType.uint32, 1](sc0) & UInt32(0x7FFF_FFFF)) >> 1)
+    if per > 8:
+        comptime for j in range(8):
+            var ch1 = lo_i + 8 + j
+            if ch1 < hi_i:
+                var sc1 = abs(x[unsafe_offset=ch1].cast[DType.float32]()) * col_l2[unsafe_offset=ch1]
+                k1[j] = Int32(Int(bitcast[DType.uint32, 1](sc1) & UInt32(0x7FFF_FFFF)) >> 1)
+    if per > 16:
+        comptime for j in range(8):
+            var ch2 = lo_i + 16 + j
+            if ch2 < hi_i:
+                var sc2 = abs(x[unsafe_offset=ch2].cast[DType.float32]()) * col_l2[unsafe_offset=ch2]
+                k2[j] = Int32(Int(bitcast[DType.uint32, 1](sc2) & UInt32(0x7FFF_FFFF)) >> 1)
+
+    var red = stack_allocation[64, Int32, address_space=AddressSpace.SHARED]()
+    var thr = 0
+    for bi in range(30):
+        var cand = Int32(thr | (1 << (29 - bi)))
+        var cnt = Int32(0)
+        comptime for j in range(8):
+            if k0[j] >= cand:
+                cnt += 1
+        if per > 8:
+            comptime for j in range(8):
+                if k1[j] >= cand:
+                    cnt += 1
+        if per > 16:
+            comptime for j in range(8):
+                if k2[j] >= cand:
+                    cnt += 1
+        cnt = warp.sum(cnt)
+        var buf = (bi & 1) * 32
+        if lane == 0:
+            red[unsafe_offset=buf + wid] = cnt
+        barrier()
+        var tot = Int32(0)
+        comptime for w in range(32):
+            tot += red[unsafe_offset=buf + w]
+        if Int(tot) >= Int(nsel):
+            thr = Int(cand)
+
+    var sh_cnt = stack_allocation[1, Int32, address_space=AddressSpace.SHARED]()
+    if tid == 0:
+        sh_cnt[unsafe_offset=0] = 0
+    barrier()
+    var ns = Int(n_sets)
+    var cb = Int(ctrl_base)
+    var cap = Int(d0_cap)
+    var out_base = Int(lin_id) * cap
+    for off_c in range(per):
+        var ch = lo_i + off_c
+        if ch < hi_i:
+            var kv = k0[off_c] if off_c < 8 else (k1[off_c - 8] if off_c < 16 else k2[off_c - 16])
+            if Int(kv) >= thr:
+                var sidx = hash_set_idx(ch, ns)
+                var hit = False
+                for w in range(WAYS):
+                    var word = slot_ctrl[unsafe_offset=cb + sidx * WAYS + w]
+                    if ((word >> 30) & UInt64(3)) == UInt64(0) and Int(word & UInt64(0xFFFF)) == ch:
+                        hit = True
+                        break
+                if not hit:
+                    var pos = Int(Atomic[DType.int32, scope="block"].fetch_add(sh_cnt, Int32(1)))
+                    if pos < cap:
+                        d0_miss_out[unsafe_offset=out_base + pos] = Int32(ch)
+    barrier()
+    if tid == 0:
+        var fn_c = Int(sh_cnt[unsafe_offset=0])
+        if fn_c > cap:
+            fn_c = cap
+        d0_miss_cnt[unsafe_offset=Int(lin_id)] = Int32(fn_c)
+
+# Scatter 0-SM Copy-Engine DMA prestaged rows from dma_stage_dev into parameterized CacheArena HBM slots.
+# desc[4*d + {0,1,2,3}] = (lin_id, ch, slab_byte_offset, row_bytes). Launch: grid_dim=n_descs, block_dim=128.
+def scatter_dma_slab_to_arena_kernel[
+    do: ImmOrigin, so: ImmOrigin, co: MutOrigin, b0: MutOrigin, b1: MutOrigin, b2: MutOrigin, po: MutOrigin
+](
+    descs: ImmPointer[Int32, do],
+    slab_u32: ImmPointer[UInt32, so],
+    slot_ctrl: MutPointer[UInt64, co],
+    small_u32: MutPointer[UInt32, b0],
+    med_u32: MutPointer[UInt32, b1],
+    large_u32: MutPointer[UInt32, b2],
+    pin_conflicts: MutPointer[Int32, po],
+    sets_small_med: Int32,
+    sets_large: Int32,
+    completed_seq: UInt32,
+    prestage_seq: UInt32,
+):
+    var d_idx = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var lin_id = Int(descs[unsafe_offset=d_idx * 4])
+    var ch = Int(descs[unsafe_offset=d_idx * 4 + 1])
+    var slab_word_off = Int(descs[unsafe_offset=d_idx * 4 + 2]) >> 2
+    var row_words = Int(descs[unsafe_offset=d_idx * 4 + 3]) >> 2
+    var lr = lin_id >> 2
+    var cls = lin_id & 3
+    var s_sm = Int(sets_small_med)
+    var s_lg = Int(sets_large)
+    var slots_sm = s_sm * WAYS
+    var slots_lg = s_lg * WAYS
+    var slots_per_layer = slots_sm * 3 + slots_lg
+    var ns = s_lg if cls == 2 else s_sm
+    var cb_off = 0
+    var bbase = lr * slots_sm
+    if cls == 1:
+        cb_off = slots_sm
+        bbase = (lr * 2) * slots_sm
+    elif cls == 2:
+        cb_off = 2 * slots_sm
+        bbase = lr * slots_lg
+    elif cls == 3:
+        cb_off = 2 * slots_sm + slots_lg
+        bbase = (lr * 2 + 1) * slots_sm
+    var cb = lr * slots_per_layer + cb_off
+    var sidx = hash_set_idx(ch, ns)
+    var sh_slot = stack_allocation[1, Int32, address_space=AddressSpace.SHARED]()
+
+    if tid == 0:
+        var claimed = -1
+        for _ in range(WAYS * 2):
+            var already = -1
+            var victim = -1
+            var victim_word = UInt64(0)
+            var best_f = 999
+            var best_s = UInt32(0xFFFF_FFFF)
+            for w in range(WAYS):
+                var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](
+                    slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
+                )
+                var st_bits = Int((word >> 30) & UInt64(3))
+                var w_ch = Int(word & UInt64(0xFFFF))
+                var w_f = Int((word >> 16) & UInt64(15))
+                var w_seq = UInt32((word >> 32) & UInt64(0x0FFF_FFFF))
+                if (st_bits == 0 or st_bits == 1) and w_ch == ch:
+                    already = w
+                    victim_word = word
+                    break
+                if st_bits == 3:
+                    victim = w
+                    victim_word = word
+                    best_f = -1
+                    break
+                elif st_bits == 0 and w_seq <= completed_seq and best_f >= 0:
+                    if w_f < best_f or (w_f == best_f and w_seq < best_s):
+                        best_f = w_f
+                        best_s = w_seq
+                        victim = w
+                        victim_word = word
+            if already >= 0:
+                if ((victim_word >> 30) & UInt64(3)) == UInt64(0):
+                    var nf = Int((victim_word >> 16) & UInt64(15))
+                    if nf < 15:
+                        nf += 1
+                    var old_sq = UInt32((victim_word >> 32) & UInt64(0x0FFF_FFFF))
+                    var use_sq = prestage_seq if prestage_seq > old_sq else old_sq
+                    var nw = (UInt64(use_sq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
+                    _ = Atomic[DType.uint64, scope="device"].compare_exchange[
+                        failure_ordering=Ordering.RELAXED,
+                        success_ordering=Ordering.RELEASE,
+                    ](slot_ctrl.unsafe_offset(cb + sidx * WAYS + already), victim_word, nw)
+                break
+            if victim < 0:
+                _ = Atomic[DType.int32, scope="device"].fetch_add(pin_conflicts, Int32(1))
+                break
+            var fill_w = (UInt64(prestage_seq) << 32) | (UInt64(1) << 30) | UInt64(ch)
+            if Atomic[DType.uint64, scope="device"].compare_exchange[
+                failure_ordering=Ordering.RELAXED,
+                success_ordering=Ordering.ACQUIRE_RELEASE,
+            ](slot_ctrl.unsafe_offset(cb + sidx * WAYS + victim), victim_word, fill_w):
+                claimed = victim
+                if best_f >= 0:
+                    for w in range(WAYS):
+                        if w != victim:
+                            var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
+                            var sw = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.RELAXED](c_ptr)
+                            var sst = Int((sw >> 30) & UInt64(3))
+                            var sseq = UInt32((sw >> 32) & UInt64(0x0FFF_FFFF))
+                            var sf = Int((sw >> 16) & UInt64(15))
+                            if sst == 0 and sseq <= completed_seq and sf > 0:
+                                var aged = (sw & ~UInt64(0xF << 16)) | (UInt64(sf - 1) << 16)
+                                _ = Atomic[DType.uint64, scope="device"].compare_exchange[
+                                    failure_ordering=Ordering.RELAXED,
+                                    success_ordering=Ordering.RELAXED,
+                                ](c_ptr, sw, aged)
+                break
+        sh_slot[unsafe_offset=0] = Int32(claimed)
+    barrier()
+
+    var vic = Int(sh_slot[unsafe_offset=0])
+    if vic >= 0:
+        var dst_slot = bbase + sidx * WAYS + vic
+        var dst_off = dst_slot * row_words
+        if cls == 0:
+            for w4 in range(tid, row_words // 4, 128):
+                var v = slab_u32.unsafe_offset(slab_word_off + 4 * w4).unsafe_load[width=4, alignment=16]()
+                med_u32.unsafe_offset(dst_off + 4 * w4).unsafe_store[alignment=16](v)
+        elif cls == 2:
+            for w4 in range(tid, row_words // 4, 128):
+                var v = slab_u32.unsafe_offset(slab_word_off + 4 * w4).unsafe_load[width=4, alignment=16]()
+                large_u32.unsafe_offset(dst_off + 4 * w4).unsafe_store[alignment=16](v)
+        else:
+            for w4 in range(tid, row_words // 4, 128):
+                var v = slab_u32.unsafe_offset(slab_word_off + 4 * w4).unsafe_load[width=4, alignment=16]()
+                small_u32.unsafe_offset(dst_off + 4 * w4).unsafe_store[alignment=16](v)
+        barrier()
+        if tid == 0:
+            fence[ordering=Ordering.RELEASE, scope="device"]()
+            var ready_w = (UInt64(prestage_seq) << 32) | (UInt64(1) << 16) | UInt64(ch)
+            Atomic[DType.uint64, scope="device"].store[ordering=Ordering.RELEASE](
+                slot_ctrl.unsafe_offset(cb + sidx * WAYS + vic), ready_w
+            )
+
+# Exact Costate-Weighted Interior Selector + W=8 Recency Bitset + Wait-Free 64-Bit CAS Pin + Compact Miss List Output.
+# Multi-chunk ceildiv(kk, SB) loop supports up to 24 * 1024 = 24,576 input channels in ascending order.
+# Launch: grid_dim=m, block_dim=SB (1024).
+# cyc_stats[0..6]:
+#   [0] = per_col_requested_bytes
+#   [1] = per_col_hbm_hit_bytes (pre-DMA hits; resolve_patched_slots adds patched hits)
+#   [2] = cycle_union_bytes
+#   [3] = pre_cycle_resident_union_bytes
+#   [4] = post_prestage_resident_union_bytes
+#   [5] = verify_miss_union_bytes (entering verify before batched DMA; equals KSE miss bytes when bypass_cache=1)
+#   [6] = post_dma_kse_miss_union_bytes (updated by resolve_patched_slots_kernel; nonzero only on true pin_conflicts)
+def select_resolve_and_pin_m[
+    xo: ImmOrigin, lo: ImmOrigin, no: ImmOrigin, wo: ImmOrigin, bo: ImmOrigin,
+    co: MutOrigin, cho: MutOrigin, slo: MutOrigin, cno: MutOrigin, ufo: MutOrigin,
+    sto: MutOrigin, mlo: MutOrigin, mco: MutOrigin,
+](
+    x: ImmPointer[BFloat16, xo],
+    col_l2: ImmPointer[Float32, lo],
+    nsel_cols: ImmPointer[Int32, no],
+    w8_pref_cols: ImmPointer[Int32, wo],
+    w8_bitset: ImmPointer[UInt64, bo],
+    slot_ctrl: MutPointer[UInt64, co],
+    sel_ch: MutPointer[Int32, cho],
+    sel_slot: MutPointer[Int32, slo],
+    sel_cnt: MutPointer[Int32, cno],
+    union_flags: MutPointer[Int32, ufo],
+    cyc_stats: MutPointer[Int64, sto],
+    miss_list: MutPointer[Int32, mlo],
+    miss_cnt: MutPointer[Int32, mco],
+    kdim: Int32, max_k_in: Int32, row_bytes: Int32, lin_id: Int32,
+    n_sets: Int32, ctrl_base: Int32, bucket_slot_base: Int32,
+    lin_woff: Int32, bitset_words_per_plane: Int32,
+    cycle_start_seq: UInt32, active_seq: UInt32,
+    union_stamp_base: Int32, bypass_cache: Int32,
+):
+    var col = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var wid = tid >> 5
+    var kk = Int(kdim)
+    var mk = Int(max_k_in)
+    var nsel = Int(nsel_cols[unsafe_offset=col])
+    var use_w8 = Int(w8_pref_cols[unsafe_offset=col]) != 0
+    var lw_off = Int(lin_woff)
+    var bwp = Int(bitset_words_per_plane)
+
+    var per = (kk + SB - 1) // SB
+    var lo_i = tid * per
+    var hi_i = lo_i + per
+    if hi_i > kk:
+        hi_i = kk
+
+    var k0 = SIMD[DType.int32, 8](-1)
+    var k1 = SIMD[DType.int32, 8](-1)
+    var k2 = SIMD[DType.int32, 8](-1)
+    comptime for j in range(8):
+        var ch = lo_i + j
+        if ch < hi_i:
+            var sc = abs(x[unsafe_offset=col * kk + ch].cast[DType.float32]()) * col_l2[unsafe_offset=ch]
+            var fb = Int(bitcast[DType.uint32, 1](sc) & UInt32(0x7FFF_FFFF)) >> 1
+            if use_w8:
+                var w_off = lw_off + (ch >> 6)
+                var mask = UInt64(1) << UInt64(ch & 63)
+                var hot = UInt64(0)
+                comptime for p in range(8):
+                    hot |= w8_bitset[unsafe_offset=p * bwp + w_off] & mask
+                if hot != UInt64(0):
+                    fb |= (1 << 30)
+            k0[j] = Int32(fb)
+    if per > 8:
+        comptime for j in range(8):
+            var ch = lo_i + 8 + j
+            if ch < hi_i:
+                var sc = abs(x[unsafe_offset=col * kk + ch].cast[DType.float32]()) * col_l2[unsafe_offset=ch]
+                var fb = Int(bitcast[DType.uint32, 1](sc) & UInt32(0x7FFF_FFFF)) >> 1
+                if use_w8:
+                    var w_off = lw_off + (ch >> 6)
+                    var mask = UInt64(1) << UInt64(ch & 63)
+                    var hot = UInt64(0)
+                    comptime for p in range(8):
+                        hot |= w8_bitset[unsafe_offset=p * bwp + w_off] & mask
+                    if hot != UInt64(0):
+                        fb |= (1 << 30)
+                k1[j] = Int32(fb)
+    if per > 16:
+        comptime for j in range(8):
+            var ch = lo_i + 16 + j
+            if ch < hi_i:
+                var sc = abs(x[unsafe_offset=col * kk + ch].cast[DType.float32]()) * col_l2[unsafe_offset=ch]
+                var fb = Int(bitcast[DType.uint32, 1](sc) & UInt32(0x7FFF_FFFF)) >> 1
+                if use_w8:
+                    var w_off = lw_off + (ch >> 6)
+                    var mask = UInt64(1) << UInt64(ch & 63)
+                    var hot = UInt64(0)
+                    comptime for p in range(8):
+                        hot |= w8_bitset[unsafe_offset=p * bwp + w_off] & mask
+                    if hot != UInt64(0):
+                        fb |= (1 << 30)
+                k2[j] = Int32(fb)
+
+    var red = stack_allocation[64, Int32, address_space=AddressSpace.SHARED]()
+    var thr = 0
+    for bi in range(31):
+        var cand = Int32(thr | (1 << (30 - bi)))
+        var cnt = Int32(0)
+        comptime for j in range(8):
+            if k0[j] >= cand:
+                cnt += 1
+        if per > 8:
+            comptime for j in range(8):
+                if k1[j] >= cand:
+                    cnt += 1
+        if per > 16:
+            comptime for j in range(8):
+                if k2[j] >= cand:
+                    cnt += 1
+        cnt = warp.sum(cnt)
+        var buf = (bi & 1) * 32
+        if lane == 0:
+            red[unsafe_offset=buf + wid] = cnt
+        barrier()
+        var tot = Int32(0)
+        comptime for w in range(32):
+            tot += red[unsafe_offset=buf + w]
+        if Int(tot) >= nsel:
+            thr = Int(cand)
+
+    var above_m = 0
+    var eq_m = 0
+    comptime for j in range(8):
+        if Int(k0[j]) > thr:
+            above_m += 1
+        elif Int(k0[j]) == thr:
+            eq_m += 1
+    if per > 8:
+        comptime for j in range(8):
+            if Int(k1[j]) > thr:
+                above_m += 1
+            elif Int(k1[j]) == thr:
+                eq_m += 1
+    if per > 16:
+        comptime for j in range(8):
+            if Int(k2[j]) > thr:
+                above_m += 1
+            elif Int(k2[j]) == thr:
+                eq_m += 1
+
+    var p_ab = stack_allocation[SB, Int32, address_space=AddressSpace.SHARED]()
+    var p_eq = stack_allocation[SB, Int32, address_space=AddressSpace.SHARED]()
+    p_ab[unsafe_offset=tid] = Int32(above_m)
+    p_eq[unsafe_offset=tid] = Int32(eq_m)
+    barrier()
+    comptime for step in range(10):
+        comptime off = 1 << step
+        var va = Int32(0)
+        var ve = Int32(0)
+        if tid >= off:
+            va = p_ab[unsafe_offset=tid - off]
+            ve = p_eq[unsafe_offset=tid - off]
+        barrier()
+        p_ab[unsafe_offset=tid] = p_ab[unsafe_offset=tid] + va
+        p_eq[unsafe_offset=tid] = p_eq[unsafe_offset=tid] + ve
+        barrier()
+
+    var tot_above = Int(p_ab[unsafe_offset=SB - 1])
+    var tie_quota = nsel - tot_above
+    if tie_quota < 0:
+        tie_quota = 0
+    var eq_before = Int(p_eq[unsafe_offset=tid]) - eq_m
+
+    var eq_take = 0
+    if eq_before < tie_quota:
+        var rem_q = tie_quota - eq_before
+        eq_take = eq_m if eq_m < rem_q else rem_q
+    var my_keep = above_m + eq_take
+    barrier()
+    p_ab[unsafe_offset=tid] = Int32(my_keep)
+    barrier()
+    comptime for step in range(10):
+        comptime off = 1 << step
+        var vk = Int32(0)
+        if tid >= off:
+            vk = p_ab[unsafe_offset=tid - off]
+        barrier()
+        p_ab[unsafe_offset=tid] = p_ab[unsafe_offset=tid] + vk
+        barrier()
+
+    var out_pos = Int(p_ab[unsafe_offset=tid]) - my_keep
+    var eq_used = 0
+    var col_base = col * mk
+    for off_c in range(per):
+        var ch = lo_i + off_c
+        if ch < hi_i:
+            var kv = k0[off_c] if off_c < 8 else (k1[off_c - 8] if off_c < 16 else k2[off_c - 16])
+            var take = False
+            if Int(kv) > thr:
+                take = True
+            elif Int(kv) == thr and eq_used < eq_take:
+                take = True
+                eq_used += 1
+            if take:
+                sel_ch[unsafe_offset=col_base + out_pos] = Int32(ch)
+                out_pos += 1
+    if tid == SB - 1:
+        sel_cnt[unsafe_offset=col] = Int32(nsel)
+    barrier()
+
+    var ns = Int(n_sets)
+    var cb = Int(ctrl_base)
+    var bbase = Int(bucket_slot_base)
+    var rb64 = Int64(row_bytes)
+    var u_base = Int(lin_id) * mk
+    var stamp_hit = Int(union_stamp_base) + 1
+    var stamp_miss = Int(union_stamp_base) + 2
+
+    var local_req_b = Int64(0)
+    var local_col_hit_b = Int64(0)
+    var local_union_b = Int64(0)
+    var local_pre_res_b = Int64(0)
+    var local_post_res_b = Int64(0)
+    var local_miss_union_b = Int64(0)
+
+    for idx_i in range(tid, nsel, SB):
+        var ch = Int(sel_ch[unsafe_offset=col_base + idx_i])
+        local_req_b += rb64
+
+        var sidx = hash_set_idx(ch, ns)
+        var resolved = -1
+        var was_ready = False
+        var was_pre_cycle = False
+
+        for w in range(WAYS):
+            var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
+            var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+            if ((word >> 30) & UInt64(3)) == UInt64(0) and Int(word & UInt64(0xFFFF)) == ch:
+                was_ready = True
+                var old_seq = UInt32((word >> 32) & UInt64(0x0FFF_FFFF))
+                if old_seq < cycle_start_seq:
+                    was_pre_cycle = True
+                if Int(bypass_cache) == 0:
+                    var nf = Int((word >> 16) & UInt64(15))
+                    if nf < 15:
+                        nf += 1
+                    var desired = (UInt64(active_seq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
+                    var ok = Atomic[DType.uint64, scope="device"].compare_exchange[
+                        failure_ordering=Ordering.ACQUIRE,
+                        success_ordering=Ordering.ACQUIRE_RELEASE,
+                    ](c_ptr, word, desired)
+                    if ok:
+                        resolved = bbase + sidx * WAYS + w
+                    else:
+                        var word2 = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                        if ((word2 >> 30) & UInt64(3)) == UInt64(0) and Int(word2 & UInt64(0xFFFF)) == ch:
+                            var seq2 = UInt32((word2 >> 32) & UInt64(0x0FFF_FFFF))
+                            if seq2 >= active_seq:
+                                resolved = bbase + sidx * WAYS + w
+                break
+
+        sel_slot[unsafe_offset=col_base + idx_i] = Int32(resolved)
+        if resolved >= 0:
+            local_col_hit_b += rb64
+
+        var uf_ptr = union_flags.unsafe_offset(u_base + ch)
+        var my_stamp = Int32(stamp_hit if was_ready else stamp_miss)
+        var old_uf = Atomic[DType.int32, scope="device"].load[ordering=Ordering.RELAXED](uf_ptr)
+        if Int(old_uf) < Int(union_stamp_base) + 1:
+            if Atomic[DType.int32, scope="device"].compare_exchange[
+                failure_ordering=Ordering.RELAXED,
+                success_ordering=Ordering.RELAXED,
+            ](uf_ptr, old_uf, my_stamp):
+                local_union_b += rb64
+                if was_pre_cycle:
+                    local_pre_res_b += rb64
+                if was_ready:
+                    local_post_res_b += rb64
+                else:
+                    local_miss_union_b += rb64
+                    if Int(bypass_cache) == 0:
+                        var mpos = Int(Atomic[DType.int32, scope="device"].fetch_add(miss_cnt, Int32(1)))
+                        miss_list[unsafe_offset=mpos * 2] = lin_id
+                        miss_list[unsafe_offset=mpos * 2 + 1] = Int32(ch)
+
+    var sh64 = stack_allocation[6, Int64, address_space=AddressSpace.SHARED]()
+    if tid < 6:
+        sh64[unsafe_offset=tid] = 0
+    barrier()
+    if local_req_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(0), local_req_b)
+    if local_col_hit_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(1), local_col_hit_b)
+    if local_union_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(2), local_union_b)
+    if local_pre_res_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(3), local_pre_res_b)
+    if local_post_res_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(4), local_post_res_b)
+    if local_miss_union_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh64.unsafe_offset(5), local_miss_union_b)
+    barrier()
+    if tid < 6 and sh64[unsafe_offset=tid] > 0:
+        _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(tid), sh64[unsafe_offset=tid])
+
+# Patch sel_slot from -1 to >= 0 after batched Copy-Engine DMA + scatter_dma_slab_to_arena_kernel.
+# Any channel still missing (only active pin_conflicts) remains -1 for 16B apply_corr_kse fallback and is metered in cyc_stats[6].
+# Launch: grid_dim=m, block_dim=256.
+def resolve_patched_slots_kernel[
+    cho: ImmOrigin, cno: ImmOrigin, co: MutOrigin, slo: MutOrigin, ufo: MutOrigin, sto: MutOrigin
+](
+    sel_ch: ImmPointer[Int32, cho],
+    sel_cnt: ImmPointer[Int32, cno],
+    slot_ctrl: MutPointer[UInt64, co],
+    sel_slot: MutPointer[Int32, slo],
+    union_flags: MutPointer[Int32, ufo],
+    cyc_stats: MutPointer[Int64, sto],
+    max_k_in: Int32, row_bytes: Int32, lin_id: Int32,
+    n_sets: Int32, ctrl_base: Int32, bucket_slot_base: Int32,
+    active_seq: UInt32, union_stamp_base: Int32,
+):
+    var col = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var mk = Int(max_k_in)
+    var nsel = Int(sel_cnt[unsafe_offset=col])
+    var col_base = col * mk
+    var ns = Int(n_sets)
+    var cb = Int(ctrl_base)
+    var bbase = Int(bucket_slot_base)
+    var u_base = Int(lin_id) * mk
+    var rb64 = Int64(row_bytes)
+    var stamp_miss = Int32(Int(union_stamp_base) + 2)
+    var stamp_kse = Int32(Int(union_stamp_base) + 3)
+
+    var patched_col_b = Int64(0)
+    var kse_union_b = Int64(0)
+
+    for idx_i in range(tid, nsel, 256):
+        if Int(sel_slot[unsafe_offset=col_base + idx_i]) < 0:
+            var ch = Int(sel_ch[unsafe_offset=col_base + idx_i])
+            var sidx = hash_set_idx(ch, ns)
+            var resolved = -1
+            for w in range(WAYS):
+                var c_ptr = slot_ctrl.unsafe_offset(cb + sidx * WAYS + w)
+                var word = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                if ((word >> 30) & UInt64(3)) == UInt64(0) and Int(word & UInt64(0xFFFF)) == ch:
+                    var w_seq = UInt32((word >> 32) & UInt64(0x0FFF_FFFF))
+                    if w_seq >= active_seq:
+                        resolved = bbase + sidx * WAYS + w
+                    else:
+                        var nf = Int((word >> 16) & UInt64(15))
+                        var desired = (UInt64(active_seq) << 32) | (UInt64(nf) << 16) | UInt64(ch)
+                        if Atomic[DType.uint64, scope="device"].compare_exchange[
+                            failure_ordering=Ordering.ACQUIRE,
+                            success_ordering=Ordering.ACQUIRE_RELEASE,
+                        ](c_ptr, word, desired):
+                            resolved = bbase + sidx * WAYS + w
+                        else:
+                            var word2 = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.ACQUIRE](c_ptr)
+                            if ((word2 >> 30) & UInt64(3)) == UInt64(0) and Int(word2 & UInt64(0xFFFF)) == ch:
+                                if UInt32((word2 >> 32) & UInt64(0x0FFF_FFFF)) >= active_seq:
+                                    resolved = bbase + sidx * WAYS + w
+                    break
+            if resolved >= 0:
+                sel_slot[unsafe_offset=col_base + idx_i] = Int32(resolved)
+                patched_col_b += rb64
+            else:
+                var uf_ptr = union_flags.unsafe_offset(u_base + ch)
+                var exp_miss = stamp_miss
+                if Atomic[DType.int32, scope="device"].compare_exchange[
+                    failure_ordering=Ordering.RELAXED,
+                    success_ordering=Ordering.RELAXED,
+                ](uf_ptr, exp_miss, stamp_kse):
+                    kse_union_b += rb64
+
+    var sh2 = stack_allocation[2, Int64, address_space=AddressSpace.SHARED]()
+    if tid < 2:
+        sh2[unsafe_offset=tid] = 0
+    barrier()
+    if patched_col_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh2.unsafe_offset(0), patched_col_b)
+    if kse_union_b > 0:
+        _ = Atomic[DType.int64, scope="block"].fetch_add(sh2.unsafe_offset(1), kse_union_b)
+    barrier()
+    if tid == 0:
+        if sh2[unsafe_offset=0] > 0:
+            _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(1), sh2[unsafe_offset=0])
+        if sh2[unsafe_offset=1] > 0:
+            _ = Atomic[DType.int64, scope="device"].fetch_add(cyc_stats.unsafe_offset(6), sh2[unsafe_offset=1])
+
+# Deterministic Post-Selection W=8 Ring-Buffer Plane Update. Launch: grid_dim=min(m, 8), block_dim=256.
+def update_w8_bitset_m[
+    cho: ImmOrigin, cno: ImmOrigin, bo: MutOrigin
+](
+    sel_ch: ImmPointer[Int32, cho],
+    sel_cnt: ImmPointer[Int32, cno],
+    w8_bitset: MutPointer[UInt64, bo],
+    kdim: Int32, max_k_in: Int32, lin_woff: Int32, bitset_words_per_plane: Int32,
+    cur_plane_idx: Int32, col_offset: Int32,
+):
+    var col = Int(col_offset) + Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var nwords = Int(kdim) >> 6
+    var plane_base = ((Int(cur_plane_idx) + col) & 7) * Int(bitset_words_per_plane) + Int(lin_woff)
+    for w_i in range(tid, nwords, 256):
+        w8_bitset[unsafe_offset=plane_base + w_i] = UInt64(0)
+    barrier()
+    var nsel = Int(sel_cnt[unsafe_offset=col])
+    var col_base = col * Int(max_k_in)
+    for idx_i in range(tid, nsel, 256):
+        var ch = Int(sel_ch[unsafe_offset=col_base + idx_i])
+        var bw_ptr = w8_bitset.unsafe_offset(plane_base + (ch >> 6))
+        var bmask = UInt64(1) << UInt64(ch & 63)
+        for _ in range(128):
+            var cur_bw = Atomic[DType.uint64, scope="device"].load[ordering=Ordering.RELAXED](bw_ptr)
+            if (cur_bw & bmask) != UInt64(0):
+                break
+            if Atomic[DType.uint64, scope="device"].compare_exchange[
+                failure_ordering=Ordering.RELAXED,
+                success_ordering=Ordering.RELAXED,
+            ](bw_ptr, cur_bw, cur_bw | bmask):
+                break
+
+# Wait-free Hybrid Consumer Kernel (CACHE_BIT_EXACT 0.0-ULP invariant).
+# Launch: grid_dim=(ceildiv(n, 128), KS, m), block_dim=128.
+def apply_corr_hybrid_m[
+    sro: ImmOrigin, xo: ImmOrigin, cho: ImmOrigin, slo: ImmOrigin, cno: ImmOrigin,
+    bo: ImmOrigin, ho: ImmOrigin, po: MutOrigin
+](
+    s_row: ImmPointer[Float32, sro],
+    x: ImmPointer[BFloat16, xo],
+    sel_ch: ImmPointer[Int32, cho],
+    sel_slot: ImmPointer[Int32, slo],
+    sel_cnt: ImmPointer[Int32, cno],
+    bucket_u8: ImmPointer[UInt8, bo],
+    plug_host: ImmPointer[UInt8, ho],
+    part: MutPointer[Float32, po],
+    n: Int32, kdim: Int32, max_k_in: Int32,
+):
+    var tid = Int(thread_idx.x)
+    var r = Int(block_idx.x) * 128 + tid
+    var s = Int(block_idx.y)
+    var col = Int(block_idx.z)
+    var nn = Int(n)
+    var kk = Int(kdim)
+    var half = nn // 2
+    var cn = Int(sel_cnt[unsafe_offset=col])
+    var chunk = (cn + KS - 1) // KS
+    var lo = s * chunk
+    var hi = lo + chunk
+    if hi > cn:
+        hi = cn
+    var sh = stack_allocation[64, UInt8, address_space=AddressSpace.SHARED]()
+    var sr = s_row[unsafe_offset=r] if r < nn else Float32(0)
+    var acc = Float32(0)
+    var col_sel_base = col * Int(max_k_in)
+    var x_base = col * kk
+    var r_byte = r >> 1
+    var r_shift = UInt8(4 * (r & 1))
+
+    for i in range(lo, hi):
+        var c = Int(sel_ch[unsafe_offset=col_sel_base + i])
+        var slot = Int(sel_slot[unsafe_offset=col_sel_base + i])
+        var xv = x[unsafe_offset=x_base + c].cast[DType.float32]()
+        if slot >= 0:
+            if r < nn:
+                var pb = bucket_u8[unsafe_offset=slot * half + r_byte]
+                var u = Int((pb >> r_shift) & UInt8(15))
+                acc += (Float32(u - 8) * sr) * xv
+        elif slot <= -2:
+            var st_slot = -slot - 2
+            if r < nn:
+                var pb = plug_host[unsafe_offset=st_slot * half + r_byte]
+                var u = Int((pb >> r_shift) & UInt8(15))
+                acc += (Float32(u - 8) * sr) * xv
+        else:
+            if (tid & 31) == 0 and r < nn:
+                var v16 = plug_host.unsafe_offset(c * half + r_byte).unsafe_load[width=16, alignment=16]()
+                sh.unsafe_offset(tid >> 1).unsafe_store[alignment=16](v16)
+            barrier()
+            if r < nn:
+                var pb = sh[unsafe_offset=tid >> 1]
+                var u = Int((pb >> r_shift) & UInt8(15))
+                acc += (Float32(u - 8) * sr) * xv
+            barrier()
+
+    if r < nn:
+        part[unsafe_offset=(col * KS + s) * nn + r] = acc
+
+def combine_corr_m[
+    po: ImmOrigin, yo: MutOrigin
+](part: ImmPointer[Float32, po], y: MutPointer[Float32, yo], n: Int32):
+    var r = Int(global_idx.x)
+    var nn = Int(n)
+    if r >= nn:
+        return
+    var col = Int(block_idx.y)
+    var base = col * KS * nn
+    var acc = part[unsafe_offset=base + r]
+    for s in range(1, KS):
+        acc = acc + part[unsafe_offset=base + s * nn + r]
+    var yidx = col * nn + r
+    y[unsafe_offset=yidx] = y[unsafe_offset=yidx] + acc
+
+# Multi-layer KV carried-error reduction vs full-residual RI-006 reference KV across n_layers x (K, V) at step s.
+# Launch: grid_dim=gen_steps, block_dim=256.
+def kv_velocity_reduce_kernel[
+    ak: ImmOrigin, av: ImmOrigin, rk: ImmOrigin, rv: ImmOrigin, oo: MutOrigin
+](
+    arm_k: ImmPointer[Float32, ak],
+    arm_v: ImmPointer[Float32, av],
+    ref_k: ImmPointer[Float32, rk],
+    ref_v: ImmPointer[Float32, rv],
+    rel_err_out: MutPointer[Float32, oo],
+    nkv: Int32, hd: Int32, ctx_len: Int32, n_layers: Int32, ref_ctx_len: Int32, q_start: Int32,
+):
+    var s = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var q = Int(q_start) + s
+    var stride_pos = Int(nkv) * Int(hd)
+    var stride_l_arm = Int(ctx_len) * stride_pos
+    var stride_l_ref = Int(ref_ctx_len) * stride_pos
+    var diff_sq = Float64(0)
+    var ref_sq = Float64(0)
+    var total_elems = Int(n_layers) * stride_pos
+    for idx in range(tid, total_elems, 256):
+        var lr = idx // stride_pos
+        var rem = idx - lr * stride_pos
+        var a_off = lr * stride_l_arm + q * stride_pos + rem
+        var r_off = lr * stride_l_ref + q * stride_pos + rem
+        var dk = Float64(arm_k[unsafe_offset=a_off] - ref_k[unsafe_offset=r_off])
+        var dv = Float64(arm_v[unsafe_offset=a_off] - ref_v[unsafe_offset=r_off])
+        var rk_v = Float64(ref_k[unsafe_offset=r_off])
+        var rv_v = Float64(ref_v[unsafe_offset=r_off])
+        diff_sq += dk * dk + dv * dv
+        ref_sq += rk_v * rk_v + rv_v * rv_v
+    var sh_d = stack_allocation[256, Float64, address_space=AddressSpace.SHARED]()
+    var sh_r = stack_allocation[256, Float64, address_space=AddressSpace.SHARED]()
+    sh_d[unsafe_offset=tid] = diff_sq
+    sh_r[unsafe_offset=tid] = ref_sq
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            sh_d[unsafe_offset=tid] = sh_d[unsafe_offset=tid] + sh_d[unsafe_offset=tid + off]
+            sh_r[unsafe_offset=tid] = sh_r[unsafe_offset=tid] + sh_r[unsafe_offset=tid + off]
+        barrier()
+    if tid == 0:
+        var denom = sh_r[unsafe_offset=0] if sh_r[unsafe_offset=0] > 1e-12 else 1e-12
+        rel_err_out[unsafe_offset=s] = Float32(sqrt(sh_d[unsafe_offset=0] / denom))
+
+# Chunked vocab logits projection: reads emb[v_local * h_dim + k] and writes logits[gcol * v_total + v_offset + v_local].
+def logits_warp_m[
+    xo: ImmOrigin, eo: ImmOrigin, lo: MutOrigin
+](
+    hidden: ImmPointer[BFloat16, xo],
+    emb: ImmPointer[BFloat16, eo],
+    logits: MutPointer[Float32, lo],
+    h_dim: Int32, v_total: Int32, v_offset: Int32, v_chunk_len: Int32, m: Int32,
+):
+    var tid = Int(thread_idx.x)
+    var lane = tid & 31
+    var wid = tid >> 5
+    var v_local = Int(block_idx.x) * 4 + wid
+    var col0 = Int(block_idx.y) * BCOL
+    var mm = Int(m)
+    var hh = Int(h_dim)
+    var vv_tot = Int(v_total)
+    var v_off = Int(v_offset)
+    var v_clen = Int(v_chunk_len)
+    var red = stack_allocation[BCOL * 128, Float32, address_space=AddressSpace.SHARED]()
+    var acc = SIMD[DType.float32, BCOL](0)
+    if v_local < v_clen:
+        var ebase = v_local * hh
+        for k in range(lane, hh, 32):
+            var ev = emb[unsafe_offset=ebase + k].cast[DType.float32]()
+            comptime for col in range(BCOL):
+                var gcol = col0 + col
+                if gcol < mm:
+                    acc[col] += hidden[unsafe_offset=gcol * hh + k].cast[DType.float32]() * ev
+    comptime for col in range(BCOL):
+        red[unsafe_offset=col * 128 + tid] = acc[col]
+    barrier()
+    if lane == 0 and v_local < v_clen:
+        comptime for col in range(BCOL):
+            var gcol = col0 + col
+            if gcol < mm:
+                var s = Float32(0)
+                var rbase = col * 128 + wid * 32
+                for j in range(32):
+                    s += red[unsafe_offset=rbase + j]
+                logits[unsafe_offset=gcol * vv_tot + v_off + v_local] = s
+
+def ce_argmax_block_m[
+    lo: ImmOrigin, to: ImmOrigin, so: MutOrigin, io: MutOrigin
+](
+    lg: ImmPointer[Float32, lo],
+    tgt: ImmPointer[Int32, to],
+    loss: MutPointer[Float32, so],
+    top1: MutPointer[Int32, io],
+    v_total: Int32,
+):
+    var col = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var vv = Int(v_total)
+    var lbase = col * vv
+    var rmx = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var rmi = stack_allocation[256, Int32, address_space=AddressSpace.SHARED]()
+    var mx = Float32(-1e30)
+    var mi = Int32(vv)
+    for v in range(tid, vv, 256):
+        var x = bf16r(lg[unsafe_offset=lbase + v])
+        if x > mx or (x == mx and Int32(v) < mi):
+            mx = x
+            mi = Int32(v)
+    rmx[unsafe_offset=tid] = mx
+    rmi[unsafe_offset=tid] = mi
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            var bx = rmx[unsafe_offset=tid + off]
+            var bi = rmi[unsafe_offset=tid + off]
+            var ax = rmx[unsafe_offset=tid]
+            var ai = rmi[unsafe_offset=tid]
+            if bx > ax or (bx == ax and bi < ai):
+                rmx[unsafe_offset=tid] = bx
+                rmi[unsafe_offset=tid] = bi
+        barrier()
+    var gmx = rmx[unsafe_offset=0]
+    var gmi = rmi[unsafe_offset=0]
+    var ps = Float32(0)
+    for v in range(tid, vv, 256):
+        ps += exp(bf16r(lg[unsafe_offset=lbase + v]) - gmx)
+    barrier()
+    rmx[unsafe_offset=tid] = ps
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            rmx[unsafe_offset=tid] = rmx[unsafe_offset=tid] + rmx[unsafe_offset=tid + off]
+        barrier()
+    if tid == 0:
+        var t = Int(tgt[unsafe_offset=col])
+        loss[unsafe_offset=col] = log(rmx[unsafe_offset=0]) + gmx - bf16r(lg[unsafe_offset=lbase + t])
+        top1[unsafe_offset=col] = gmi
+
+def margin_block_m[
+    lo: ImmOrigin, io: ImmOrigin, mo: MutOrigin
+](lg: ImmPointer[Float32, lo], top1: ImmPointer[Int32, io], gap: MutPointer[Float32, mo], v_total: Int32):
+    var col = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var vv = Int(v_total)
+    var lbase = col * vv
+    var rmx = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var t = Int(top1[unsafe_offset=col])
+    var mx = Float32(-1e30)
+    for v in range(tid, vv, 256):
+        if v != t:
+            var x = bf16r(lg[unsafe_offset=lbase + v])
+            if x > mx:
+                mx = x
+    rmx[unsafe_offset=tid] = mx
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            var bx = rmx[unsafe_offset=tid + off]
+            if bx > rmx[unsafe_offset=tid]:
+                rmx[unsafe_offset=tid] = bx
+        barrier()
+    if tid == 0:
+        gap[unsafe_offset=col] = bf16r(lg[unsafe_offset=lbase + t]) - rmx[unsafe_offset=0]
+
+def draft_argmax_margin[
+    lo: ImmOrigin, to: MutOrigin, ho: MutOrigin
+](lg: ImmPointer[Float32, lo], next_tok: MutPointer[Int32, to], host_out: MutPointer[Int32, ho], next_idx: Int32, v_total: Int32):
+    var tid = Int(thread_idx.x)
+    var vv = Int(v_total)
+    var rmx = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var rmi = stack_allocation[256, Int32, address_space=AddressSpace.SHARED]()
+    var mx = Float32(-1e30)
+    var mi = Int32(vv)
+    for v in range(tid, vv, 256):
+        var x = bf16r(lg[unsafe_offset=v])
+        if x > mx or (x == mx and Int32(v) < mi):
+            mx = x
+            mi = Int32(v)
+    rmx[unsafe_offset=tid] = mx
+    rmi[unsafe_offset=tid] = mi
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            var bx = rmx[unsafe_offset=tid + off]
+            var bi = rmi[unsafe_offset=tid + off]
+            var ax = rmx[unsafe_offset=tid]
+            var ai = rmi[unsafe_offset=tid]
+            if bx > ax or (bx == ax and bi < ai):
+                rmx[unsafe_offset=tid] = bx
+                rmi[unsafe_offset=tid] = bi
+        barrier()
+    var gmx = rmx[unsafe_offset=0]
+    var gmi = rmi[unsafe_offset=0]
+    var mx2 = Float32(-1e30)
+    for v in range(tid, vv, 256):
+        if Int32(v) != gmi:
+            var x2 = bf16r(lg[unsafe_offset=v])
+            if x2 > mx2:
+                mx2 = x2
+    barrier()
+    rmx[unsafe_offset=tid] = mx2
+    barrier()
+    comptime for step in range(8):
+        comptime off = 128 >> step
+        if tid < off:
+            var bx2 = rmx[unsafe_offset=tid + off]
+            if bx2 > rmx[unsafe_offset=tid]:
+                rmx[unsafe_offset=tid] = bx2
+        barrier()
+    if tid == 0:
+        var gap = gmx - rmx[unsafe_offset=0]
+        next_tok[unsafe_offset=Int(next_idx)] = gmi
+        host_out[unsafe_offset=0] = gmi
+        host_out[unsafe_offset=1] = Int32(Int(Float64(gap) * 100.0))
+
+def check_interior_share(sf: Float64, sr: Float64, sc: Float64, kk: Int, k_ref_tsv: Int, lin_id: Int) raises -> Tuple[Int, Int]:
+    if sf <= 0.0 or sc >= 1.0 or sf > sr + 1e-9 or sr > sc + 1e-9:
+        raise Error("BANG_BANG_REJECTION: interior share violation at linear " + String(lin_id))
+    var kf = Int(sf * Float64(kk) + 0.999999)
+    var kc = Int(sc * Float64(kk))
+    if kf < 1 or kc >= kk or k_ref_tsv < kf or k_ref_tsv > kc:
+        raise Error("BANG_BANG_REJECTION: channel count hits 0% or 100% boundary at linear " + String(lin_id))
+    return (kf, kc)
+
+def validate_and_load_flight_calibration(
+    tsv_path: String,
+    cfg: ModelConfig,
+    mut s_floor_out: List[Float64],
+    mut s_ref_out: List[Float64],
+    mut s_cap_out: List[Float64],
+    mut k_floor_out: List[Int],
+    mut k_ref_out: List[Int],
+    mut k_cap_out: List[Int],
+) raises:
+    var raw = open(tsv_path, "r").read()
+    var lines = raw.split("\n")
+    var count = 0
+    for li in range(1, len(lines)):
+        var ln = String(lines[li])
+        if ln.byte_length() < 5:
+            continue
+        var cols = ln.split("\t")
+        if len(cols) < 12:
+            raise Error("FlightCalibration TSV malformed line " + String(li))
+        var lin_id = parse_uint(String(cols[0]), "linear_id")
+        if lin_id != count:
+            raise Error("FlightCalibration linear_id out of sequence")
+        var sf = parse_f64_simple(String(cols[8]))
+        var sr = parse_f64_simple(String(cols[9]))
+        var sc = parse_f64_simple(String(cols[10]))
+        var k_ref_tsv = parse_uint(String(cols[11]), "k_cols_ref")
+        var kk = cfg.kin[lin_id & 3]
+        var k_bounds = check_interior_share(sf, sr, sc, kk, k_ref_tsv, lin_id)
+        s_floor_out.append(sf)
+        s_ref_out.append(sr)
+        s_cap_out.append(sc)
+        k_floor_out.append(k_bounds[0])
+        k_ref_out.append(k_ref_tsv)
+        k_cap_out.append(k_bounds[1])
+        count += 1
+    var expected = cfg.n_layers * 4
+    if count != expected:
+        raise Error("FlightCalibration must contain " + String(expected) + " linears, got " + String(count))
+
+# Flexible Host Backing Store: uses pinned HostBuffer when permitted, gracefully falls back to List[UInt8]
+# paired with bounded <= 160 MiB pinned staging slabs when RLIMIT_MEMLOCK restricts pinning.
+struct HostBlob(Movable):
+    var nbytes: Int
+    var is_pinned: Bool
+    var hb: HostBuffer[DType.uint8]
+    var raw: List[UInt8]
+
+    def __init__(out self, ctx: DeviceContext, nbytes: Int, prefer_pinned: Bool, force_pinned: Bool) raises:
+        self.nbytes = nbytes
+        self.raw = List[UInt8]()
+        if prefer_pinned:
+            try:
+                self.hb = ctx.enqueue_create_host_buffer[DType.uint8](nbytes)
+                self.is_pinned = True
+                return
+            except e:
+                if force_pinned:
+                    raise e^
+        self.hb = ctx.enqueue_create_host_buffer[DType.uint8](1)
+        self.is_pinned = False
+        self.raw.resize(nbytes, 0)
+
+    def mut_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+        if self.is_pinned:
+            return self.hb.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        return self.raw.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def imm_ptr(self) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
+        if self.is_pinned:
+            return self.hb.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        return self.raw.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+def copy_u64_aligned[
+    do: MutOrigin, so: ImmOrigin
+](
+    dst: MutPointer[UInt8, do],
+    src: ImmPointer[UInt8, so],
+    nbytes: Int,
+):
+    var w8 = nbytes >> 3
+    var dp = dst.unsafe_bitcast[UInt64]()
+    var sp = src.unsafe_bitcast[UInt64]()
+    for i in range(w8):
+        dp[unsafe_offset=i] = sp[unsafe_offset=i]
+    for b in range(w8 * 8, nbytes):
+        dst[unsafe_offset=b] = src[unsafe_offset=b]
+
+def dma_h2d_blob(
+    dma_ctx: DeviceContext,
+    dst_dev: DeviceBuffer[DType.uint8],
+    src_blob: HostBlob,
+    src_off: Int,
+    nbytes: Int,
+    stage_hb: HostBuffer[DType.uint8],
+    stage_cap: Int,
+) raises:
+    if src_blob.is_pinned:
+        if src_off == 0 and nbytes == len(dst_dev) and nbytes == src_blob.nbytes:
+            dma_ctx.enqueue_copy(dst_buf=dst_dev, src_buf=src_blob.hb)
+        else:
+            var sv = src_blob.hb.create_sub_buffer[DType.uint8](src_off, nbytes)
+            var dv = dst_dev.create_sub_buffer[DType.uint8](0, nbytes)
+            dma_ctx.enqueue_copy(dst_buf=dv, src_buf=sv)
+        return
+    var pos = 0
+    while pos < nbytes:
+        var take = stage_cap if (pos + stage_cap <= nbytes) else (nbytes - pos)
+        copy_u64_aligned(
+            stage_hb.unsafe_ptr(),
+            src_blob.raw.unsafe_ptr().unsafe_offset(src_off + pos),
+            take,
+        )
+        var sv = stage_hb.create_sub_buffer[DType.uint8](0, take)
+        var dv = dst_dev.create_sub_buffer[DType.uint8](pos, take)
+        dma_ctx.enqueue_copy(dst_buf=dv, src_buf=sv)
+        dma_ctx.synchronize()
+        pos += take
+
+struct RingLayerSlot(Copyable, Movable):
+    var hk32: List[DeviceBuffer[DType.uint32]]
+    var sk_v: List[DeviceBuffer[DType.float32]]
+    var srow_v: List[DeviceBuffer[DType.float32]]
+    var coll2_v: List[DeviceBuffer[DType.float32]]
+    var in_norm: DeviceBuffer[DType.bfloat16]
+    var post_norm: DeviceBuffer[DType.bfloat16]
+
+    def __init__(
+        out self,
+        ctx: DeviceContext,
+        base_dev: DeviceBuffer[DType.uint8],
+        cfg: ModelConfig,
+        layout: LayerPackLayout,
+    ):
+        self.hk32 = List[DeviceBuffer[DType.uint32]]()
+        self.sk_v = List[DeviceBuffer[DType.float32]]()
+        self.srow_v = List[DeviceBuffer[DType.float32]]()
+        self.coll2_v = List[DeviceBuffer[DType.float32]]()
+        var p = base_dev.unsafe_ptr()
+        for c in range(4):
+            var nb = cfg.nout[c] * cfg.kin[c] // 2
+            self.hk32.append(DeviceBuffer[DType.uint32](ctx, p.unsafe_offset(layout.off_hole[c]).unsafe_bitcast[UInt32](), nb // 4, owning=False))
+            self.sk_v.append(DeviceBuffer[DType.float32](ctx, p.unsafe_offset(layout.off_scales[c]).unsafe_bitcast[Float32](), cfg.nout[c] * cfg.kin[c] // 64, owning=False))
+            self.srow_v.append(DeviceBuffer[DType.float32](ctx, p.unsafe_offset(layout.off_srow[c]).unsafe_bitcast[Float32](), cfg.nout[c], owning=False))
+            self.coll2_v.append(DeviceBuffer[DType.float32](ctx, p.unsafe_offset(layout.off_coll2[c]).unsafe_bitcast[Float32](), cfg.kin[c], owning=False))
+        self.in_norm = DeviceBuffer[DType.bfloat16](ctx, p.unsafe_offset(layout.off_in_norm).unsafe_bitcast[BFloat16](), cfg.h_dim, owning=False)
+        self.post_norm = DeviceBuffer[DType.bfloat16](ctx, p.unsafe_offset(layout.off_post_norm).unsafe_bitcast[BFloat16](), cfg.h_dim, owning=False)
+
+def main() raises:
+    var args = argv()
+    var inject_bang_bang = False
+    var inject_stale_cache = False
+    var run_self_test = False
+
+    var pin_dir = String("")
+    var model_dir = String("")
+    var art_dir = String("")
+    var pos_non_flag = List[String]()
+
+    var regime = parse_uint(getenv("GLINT_REGIME", "1"), "GLINT_REGIME")
+    var vram_cap_str = getenv("GLINT_VRAM_CAP_MIB", "")
+    var fold_slots_str = getenv("GLINT_FOLD_RING_SLOTS", "")
+    var pool_mib_str = getenv("GLINT_POOL_MIB", "")
+    var cal_path = getenv("GLINT_FLIGHT_TSV", "/home/workspace/reports/glint_research_intake_20261211/wave1_costates/flight_calibration_128.tsv")
+    var pin_v2_path = getenv("GLINT_PIN_V2", "/home/workspace/lakes/p7_glint/pin_v2_ri006_kmajor/pin_v2_ri006_kmajor.safetensors")
+    var eval_tokens_path = getenv("GLINT_EVAL_TOKENS", "")
+    var arch_req = getenv("GLINT_ARCH", "auto")
+    var policy = getenv("GLINT_POLICY", "s78")
+    var frcp = getenv("GLINT_FORCE_FILE", "")
+    var jsonl_path = getenv("GLINT_TELEMETRY_JSONL", "")
+    var memlock_req = getenv("GLINT_MEMLOCK_MODE", "auto")
+    var ctx_len = parse_uint(getenv("GLINT_CTX_LEN", "2048"), "GLINT_CTX_LEN")
+    var v_chunk_cfg = parse_uint(getenv("GLINT_V_CHUNK", String(V_CHUNK_DEFAULT)), "GLINT_V_CHUNK")
+    var n_prompts = parse_uint(getenv("GLINT_N_PROMPTS", "12"), "GLINT_N_PROMPTS")
+    var gen_steps = parse_uint(getenv("GLINT_GEN_STEPS", "32"), "GLINT_GEN_STEPS")
+    var steps_override = -1
+    var tok_stride_override = -1
+
+    var ai = 1
+    while ai < len(args):
+        var a = String(args[ai])
+        if a == "--self-test":
+            run_self_test = True
+        elif a == "--inject-bang-bang":
+            inject_bang_bang = True
+        elif a == "--inject-stale-cache":
+            inject_stale_cache = True
+        elif a == "--regime" and ai + 1 < len(args):
+            ai += 1
+            regime = parse_uint(String(args[ai]), "--regime")
+        elif a == "--vram-cap-mib" and ai + 1 < len(args):
+            ai += 1
+            vram_cap_str = String(args[ai])
+        elif a == "--fold-ring-slots" and ai + 1 < len(args):
+            ai += 1
+            fold_slots_str = String(args[ai])
+        elif a == "--pool-mib" and ai + 1 < len(args):
+            ai += 1
+            pool_mib_str = String(args[ai])
+        elif a == "--calib-tsv" and ai + 1 < len(args):
+            ai += 1
+            cal_path = String(args[ai])
+        elif a == "--pin-v2" and ai + 1 < len(args):
+            ai += 1
+            pin_v2_path = String(args[ai])
+        elif a == "--pin-dir" and ai + 1 < len(args):
+            ai += 1
+            pin_dir = String(args[ai])
+        elif a == "--model-dir" and ai + 1 < len(args):
+            ai += 1
+            model_dir = String(args[ai])
+        elif a == "--art-dir" and ai + 1 < len(args):
+            ai += 1
+            art_dir = String(args[ai])
+        elif a == "--eval-tokens" and ai + 1 < len(args):
+            ai += 1
+            eval_tokens_path = String(args[ai])
+        elif a == "--arch" and ai + 1 < len(args):
+            ai += 1
+            arch_req = String(args[ai])
+        elif a == "--policy" and ai + 1 < len(args):
+            ai += 1
+            policy = String(args[ai])
+        elif a == "--force-file" and ai + 1 < len(args):
+            ai += 1
+            frcp = String(args[ai])
+        elif a == "--jsonl" and ai + 1 < len(args):
+            ai += 1
+            jsonl_path = String(args[ai])
+        elif a == "--memlock-mode" and ai + 1 < len(args):
+            ai += 1
+            memlock_req = String(args[ai])
+        elif a == "--ctx" and ai + 1 < len(args):
+            ai += 1
+            ctx_len = parse_uint(String(args[ai]), "--ctx")
+        elif a == "--v-chunk" and ai + 1 < len(args):
+            ai += 1
+            v_chunk_cfg = parse_uint(String(args[ai]), "--v-chunk")
+        elif a == "--n-prompts" and ai + 1 < len(args):
+            ai += 1
+            n_prompts = parse_uint(String(args[ai]), "--n-prompts")
+        elif a == "--gen-steps" and ai + 1 < len(args):
+            ai += 1
+            gen_steps = parse_uint(String(args[ai]), "--gen-steps")
+        elif a == "--steps" and ai + 1 < len(args):
+            ai += 1
+            steps_override = parse_uint(String(args[ai]), "--steps")
+        elif a == "--tok-stride" and ai + 1 < len(args):
+            ai += 1
+            tok_stride_override = parse_uint(String(args[ai]), "--tok-stride")
+        elif a.startswith("--"):
+            raise Error("Unknown CLI flag: " + a)
+        else:
+            pos_non_flag.append(a)
+        ai += 1
+
+    if pin_dir == "" and len(pos_non_flag) > 0:
+        pin_dir = pos_non_flag[0]
+    if model_dir == "" and len(pos_non_flag) > 1:
+        model_dir = pos_non_flag[1]
+    if art_dir == "" and len(pos_non_flag) > 2:
+        art_dir = pos_non_flag[2]
+
+    if regime != 1 and regime != 2:
+        raise Error("regime must be 1 or 2")
+    if policy != "s78" and policy != "static":
+        raise Error("GLINT_POLICY / --policy must be 's78' or 'static'")
+
+    if inject_bang_bang:
+        print("TESTING BANG_BANG_REJECTION negative control on check_interior_share...")
+        var caught_0 = False
+        var caught_1 = False
+        try:
+            _ = check_interior_share(0.0, 0.5, 0.75, 3072, 1536, 0)
+        except e0:
+            if "BANG_BANG_REJECTION" in String(e0):
+                caught_0 = True
+        try:
+            _ = check_interior_share(0.08, 0.5, 1.0, 3072, 1536, 0)
+        except e1:
+            if "BANG_BANG_REJECTION" in String(e1):
+                caught_1 = True
+        if caught_0 and caught_1:
+            print("BANG_BANG_REJECTION_TRIGGERED: 0.0 and 1.0 shares both rejected by production check_interior_share")
+            exit(3)
+        raise Error("inject_bang_bang failed to reject 0.0 or 1.0 share")
+
+    if pin_dir == "" or model_dir == "":
+        raise Error("Usage: p7_glint_draft_verify --pin-dir PIN_DIR --model-dir MODEL_DIR [--art-dir ART_DIR] [flags]")
+
+    var cfg = ModelConfig.from_model_dir(model_dir, arch_req)
+    var pool_mib = parse_f64_simple(pool_mib_str) if pool_mib_str != "" else (Float64(1024.0) if cfg.h_dim >= 5120 else Float64(564.0))
+    var fold_ring_slots = parse_uint(fold_slots_str, "fold_ring_slots") if fold_slots_str != "" else (cfg.n_layers if regime == 1 else 2)
+    if regime == 2 and (fold_ring_slots < 2 or fold_ring_slots >= cfg.n_layers):
+        if fold_ring_slots < 2:
+            raise Error("Regime 2 requires --fold-ring-slots >= 2")
+    var vram_cap_mib = parse_f64_simple(vram_cap_str) if vram_cap_str != "" else (
+        Float64(7680.0) if cfg.h_dim >= 5120 else (Float64(2048.0) if regime == 2 else Float64(4608.0))
+    )
+    var split = SplitConfig(regime, vram_cap_mib, fold_ring_slots, pool_mib, ctx_len, v_chunk_cfg, memlock_req)
+
+    var s_floor_l = List[Float64]()
+    var s_ref_l = List[Float64]()
+    var s_cap_l = List[Float64]()
+    var k_floor_l = List[Int]()
+    var k_ref_l = List[Int]()
+    var k_cap_l = List[Int]()
+    validate_and_load_flight_calibration(cal_path, cfg, s_floor_l, s_ref_l, s_cap_l, k_floor_l, k_ref_l, k_cap_l)
+
+    var arena = ArenaGeom(cfg, split.pool_mib)
+    var layout = LayerPackLayout(cfg)
+    var attrib_total_b = compute_attributable_vram_bytes(cfg, split, arena, layout, MAX_K, KS, REF_CTX)
+    var attrib_vram_mib = Float64(attrib_total_b) / (1024.0 * 1024.0)
+    if arena.pool_total_mib > split.vram_cap_mib or attrib_vram_mib > split.vram_cap_mib:
+        print(
+            "VRAM_CAP_EXCEEDED: regime", split.regime,
+            "pool_mib", arena.pool_total_mib,
+            "attributable_vram_mib", attrib_vram_mib,
+            "> vram_cap_mib", split.vram_cap_mib,
+        )
+        exit(5)
+
+    var roll = (len(pos_non_flag) > 6 and "roll" in pos_non_flag[6]) or (steps_override > 0) or (not (run_self_test or inject_stale_cache))
+    var steps = n_prompts * (63 + gen_steps)
+    if steps_override > 0:
+        steps = steps_override
+    elif len(pos_non_flag) > 3:
+        steps = parse_uint(pos_non_flag[3], "steps")
+        if roll and steps < n_prompts * (63 + gen_steps):
+            steps = n_prompts * (63 + gen_steps)
+
+    var draft_k = parse_uint(getenv("GLINT_DRAFT_K", "16"), "GLINT_DRAFT_K")
+    var stop_m100 = parse_uint(getenv("GLINT_STOP_M100", "50"), "GLINT_STOP_M100")
+    var s78_m100 = parse_uint(getenv("GLINT_S78_M100", "150"), "GLINT_S78_M100")
+    var prefill_k = parse_uint(getenv("GLINT_PREFILL_K", "8"), "GLINT_PREFILL_K")
+    var roll_off = parse_uint(getenv("GLINT_ROLL_OFFSET", "0"), "GLINT_ROLL_OFFSET")
+    var bypass_env = 1 if getenv("GLINT_BYPASS_CACHE", "0") == "1" else 0
+    var idle_vram_mib = parse_uint(getenv("GLINT_IDLE_VRAM_MIB", "0"), "GLINT_IDLE_VRAM_MIB")
+    var peak_vram_env = parse_uint(getenv("GLINT_PEAK_VRAM_MIB", "0"), "GLINT_PEAK_VRAM_MIB")
+
+    var frc = List[Int]()
+    if frcp != "":
+        frc = parse_ints(open(frcp, "r").read())
+        if len(frc) != n_prompts * gen_steps:
+            raise Error("GLINT_FORCE_FILE must hold n_prompts*gen_steps integers, got " + String(len(frc)))
+
+    if eval_tokens_path == "":
+        if art_dir != "":
+            eval_tokens_path = art_dir + "/eval_tokens_2048.txt"
+        else:
+            raise Error("Provide --eval-tokens or --art-dir")
+    var toks_i = parse_ints(open(eval_tokens_path, "r").read())
+    var min_req_toks = n_prompts * (64 + gen_steps)
+    if len(toks_i) < min_req_toks:
+        raise Error("eval_tokens too short: got " + String(len(toks_i)) + ", need >= " + String(min_req_toks))
+    var toks = List[Int32]()
+    for t in toks_i:
+        if t < 0 or t >= cfg.vocab_size:
+            raise Error("Token ID out of vocab range [0, " + String(cfg.vocab_size) + "): " + String(t))
+        toks.append(Int32(t))
+    var tok_stride = tok_stride_override if tok_stride_override > 0 else (128 if len(toks) >= 2048 else (64 + gen_steps))
+    if (n_prompts - 1) * tok_stride + roll_off + 63 + gen_steps >= len(toks):
+        if tok_stride == 128 and len(toks) >= n_prompts * (64 + gen_steps):
+            tok_stride = 64 + gen_steps
+
+    var rlim_info = parse_rlimit_memlock_kib()
+    var rlimit_kib = rlim_info[0]
+    var rlimit_unlim = rlim_info[1]
+    var prefer_pinned = (split.memlock_mode_req != "staged")
+    var force_pinned = (split.memlock_mode_req == "pinned")
+
+    var ctx = DeviceContext()
+    var fold_dma_ctx = ctx.select_stream(1) if ctx.num_streams() > 1 else ctx
+    var ks = ctx.create_stream()
+    var ev_dma_done = ctx.create_event()
+    var ev_fold_ready = List[DeviceEvent]()
+    var ev_fold_consumed = List[DeviceEvent]()
+    for _ in range(split.fold_ring_slots):
+        ev_fold_ready.append(ctx.create_event())
+        ev_fold_consumed.append(ctx.create_event())
+    var ev_lm_ready = List[DeviceEvent]()
+    var ev_lm_consumed = List[DeviceEvent]()
+    for _ in range(2):
+        ev_lm_ready.append(ctx.create_event())
+        ev_lm_consumed.append(ctx.create_event())
+
+    var pin_shards = ShardSet(pin_dir)
+    var mod_shards = ShardSet(model_dir)
+    var v2_shards = ShardSet(pin_v2_path)
+    var names: List[String] = ["self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"]
+
+    var load_t0 = perf_counter_ns()
+    var k_tr = ctx.compile_function[transpose_plug[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_trs = ctx.compile_function[transpose_scales[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+
+    # Bounded pinned staging buffers (used when memlock_mode falls back to staged)
+    var fold_stage_hb = ctx.enqueue_create_host_buffer[DType.uint8](STAGED_COPY_CHUNK_BYTES if split.regime == 2 else 1)
+    var lm_stage_hb = ctx.enqueue_create_host_buffer[DType.uint8](STAGED_COPY_CHUNK_BYTES if split.regime == 2 else 1)
+
+    # Embeddings & lm_head
+    var emb_bytes = cfg.vocab_size * cfg.h_dim * 2
+    var emb_res_dev = ctx.enqueue_create_buffer[DType.uint8](emb_bytes if split.regime == 1 else 16)
+    var lm_res_dev = ctx.enqueue_create_buffer[DType.uint8](emb_bytes if (split.regime == 1 and not cfg.tied_emb) else 16)
+    var emb_host_blob = HostBlob(ctx, emb_bytes if split.regime == 2 else 16, prefer_pinned, force_pinned)
+    var lm_host_blob = HostBlob(ctx, emb_bytes if (split.regime == 2 and not cfg.tied_emb) else 16, prefer_pinned and emb_host_blob.is_pinned, force_pinned)
+
+    if split.regime == 1:
+        var emb_tmp = HostBlob(ctx, emb_bytes, True, False)
+        mod_shards.read_tensor_into_ptr("model.embed_tokens.weight", emb_bytes, "BF16", emb_tmp.mut_ptr())
+        dma_h2d_blob(ctx, emb_res_dev, emb_tmp, 0, emb_bytes, fold_stage_hb, STAGED_COPY_CHUNK_BYTES)
+        ctx.synchronize()
+        if not cfg.tied_emb:
+            mod_shards.read_tensor_into_ptr("lm_head.weight", emb_bytes, "BF16", emb_tmp.mut_ptr())
+            dma_h2d_blob(ctx, lm_res_dev, emb_tmp, 0, emb_bytes, fold_stage_hb, STAGED_COPY_CHUNK_BYTES)
+            ctx.synchronize()
+    else:
+        mod_shards.read_tensor_into_ptr("model.embed_tokens.weight", emb_bytes, "BF16", emb_host_blob.mut_ptr())
+        if not cfg.tied_emb:
+            mod_shards.read_tensor_into_ptr("lm_head.weight", emb_bytes, "BF16", lm_host_blob.mut_ptr())
+
+    var fnorm_u8 = ctx.enqueue_create_buffer[DType.uint8](cfg.h_dim * 2)
+    var fnorm_tmp = ctx.enqueue_create_host_buffer[DType.uint8](cfg.h_dim * 2)
+    mod_shards.read_tensor_into_ptr("model.norm.weight", cfg.h_dim * 2, "BF16", fnorm_tmp.unsafe_ptr())
+    ctx.enqueue_copy(dst_buf=fnorm_u8, src_buf=fnorm_tmp)
+    ctx.synchronize()
+
+    # Load layers:
+    # - plugk_host[i_lin] always stays in host RAM (for Copy-Engine DMA + KSE fallback)
+    # - In Regime 1: fold hole_k, scales_k, s_row, col_l2, norms live resident in VRAM
+    # - In Regime 2: each layer is packed into contiguous layer_pack_host[lr] (hole_k + scales_k + s_row + col_l2 + norms)
+    var plugk_host = List[HostBlob]()
+    var all_plugs_pinned = prefer_pinned
+
+    var res_hk_u8 = List[DeviceBuffer[DType.uint8]]()
+    var res_sk_f = List[DeviceBuffer[DType.float32]]()
+    var res_srow_u8 = List[DeviceBuffer[DType.uint8]]()
+    var res_coll2_u8 = List[DeviceBuffer[DType.uint8]]()
+    var res_in_norm = List[DeviceBuffer[DType.uint8]]()
+    var res_post_norm = List[DeviceBuffer[DType.uint8]]()
+
+    var layer_pack_host = List[HostBlob]()
+    var all_fold_pinned = prefer_pinned
+
+    # Temporary load scratch for K-major transpose (freed when loop finishes)
+    var max_w_bytes = cfg.max_n_out * cfg.h_dim // 2
+    if cfg.inter_dim * cfg.h_dim // 2 > max_w_bytes:
+        max_w_bytes = cfg.inter_dim * cfg.h_dim // 2
+    var max_s_elems = (cfg.max_n_out * cfg.h_dim) // 64
+    if (cfg.inter_dim * cfg.h_dim) // 64 > max_s_elems:
+        max_s_elems = (cfg.inter_dim * cfg.h_dim) // 64
+    var tr_src_h = ctx.enqueue_create_host_buffer[DType.uint8](max_w_bytes)
+    var tr_src_d = ctx.enqueue_create_buffer[DType.uint8](max_w_bytes)
+    var tr_dst_d = ctx.enqueue_create_buffer[DType.uint8](max_w_bytes)
+    var tr_dst_h = ctx.enqueue_create_host_buffer[DType.uint8](max_w_bytes if split.regime == 2 else 16)
+    var tr_s_src_h = ctx.enqueue_create_host_buffer[DType.uint8](max_s_elems * 4)
+    var tr_s_src_d = ctx.enqueue_create_buffer[DType.uint8](max_s_elems * 4)
+    var tr_s_dst_d = ctx.enqueue_create_buffer[DType.float32](max_s_elems)
+    var tr_s_dst_h = ctx.enqueue_create_host_buffer[DType.uint8]((max_s_elems * 4) if split.regime == 2 else 16)
+
+    for l in range(cfg.n_layers):
+        var in_nm = "model.layers." + String(l) + ".input_layernorm.weight"
+        var post_nm = "model.layers." + String(l) + ".post_attention_layernorm.weight"
+        if split.regime == 1:
+            var in_b = ctx.enqueue_create_buffer[DType.uint8](cfg.h_dim * 2)
+            var post_b = ctx.enqueue_create_buffer[DType.uint8](cfg.h_dim * 2)
+            mod_shards.read_tensor_into_ptr(in_nm, cfg.h_dim * 2, "BF16", tr_src_h.unsafe_ptr())
+            ctx.enqueue_copy(dst_buf=in_b.create_sub_buffer[DType.uint8](0, cfg.h_dim * 2), src_buf=tr_src_h.create_sub_buffer[DType.uint8](0, cfg.h_dim * 2))
+            ctx.synchronize()
+            mod_shards.read_tensor_into_ptr(post_nm, cfg.h_dim * 2, "BF16", tr_src_h.unsafe_ptr())
+            ctx.enqueue_copy(dst_buf=post_b.create_sub_buffer[DType.uint8](0, cfg.h_dim * 2), src_buf=tr_src_h.create_sub_buffer[DType.uint8](0, cfg.h_dim * 2))
+            ctx.synchronize()
+            res_in_norm.append(in_b^)
+            res_post_norm.append(post_b^)
+        else:
+            var lblob = HostBlob(ctx, layout.total_bytes, prefer_pinned and all_fold_pinned, force_pinned)
+            if not lblob.is_pinned:
+                all_fold_pinned = False
+            mod_shards.read_tensor_into_ptr(in_nm, cfg.h_dim * 2, "BF16", lblob.mut_ptr().unsafe_offset(layout.off_in_norm))
+            mod_shards.read_tensor_into_ptr(post_nm, cfg.h_dim * 2, "BF16", lblob.mut_ptr().unsafe_offset(layout.off_post_norm))
+            layer_pack_host.append(lblob^)
+
+        for j in range(4):
+            var nm = "model.layers." + String(l) + "." + names[j] + ".weight"
+            var nbytes = cfg.nout[j] * cfg.kin[j] // 2
+            var s_elems = cfg.nout[j] * cfg.kin[j] // 64
+            var s_bytes = s_elems * 4
+
+            pin_shards.read_tensor_into_ptr(nm, nbytes, "U8", tr_src_h.unsafe_ptr())
+            pin_shards.read_tensor_into_ptr(nm + ".absmax", s_bytes, "F32", tr_s_src_h.unsafe_ptr())
+            ctx.enqueue_copy(dst_buf=tr_src_d.create_sub_buffer[DType.uint8](0, nbytes), src_buf=tr_src_h.create_sub_buffer[DType.uint8](0, nbytes))
+            ctx.enqueue_copy(dst_buf=tr_s_src_d.create_sub_buffer[DType.uint8](0, s_bytes), src_buf=tr_s_src_h.create_sub_buffer[DType.uint8](0, s_bytes))
+            ctx.synchronize()
+
+            var rm_sv = DeviceBuffer[DType.float32](ctx, tr_s_src_d.unsafe_ptr().unsafe_bitcast[Float32](), s_elems, owning=False)
+            ctx.enqueue_function(k_tr, tr_src_d, tr_dst_d, Int32(cfg.nout[j]), Int32(cfg.kin[j]), grid_dim=ceildiv(cfg.kin[j] * (cfg.nout[j] // 2), 256), block_dim=256)
+            ctx.enqueue_function(k_trs, rm_sv, tr_s_dst_d, Int32(cfg.nout[j]), Int32(cfg.kin[j]), grid_dim=ceildiv(s_elems, 256), block_dim=256)
+
+            if split.regime == 1:
+                var hb0 = ctx.enqueue_create_buffer[DType.uint8](nbytes)
+                var sb0 = ctx.enqueue_create_buffer[DType.float32](s_elems)
+                ctx.enqueue_copy(dst_buf=hb0, src_buf=tr_dst_d.create_sub_buffer[DType.uint8](0, nbytes))
+                ctx.enqueue_copy(dst_buf=sb0, src_buf=tr_s_dst_d.create_sub_buffer[DType.float32](0, s_elems))
+                var sr_d = ctx.enqueue_create_buffer[DType.uint8](cfg.nout[j] * 4)
+                var cl_d = ctx.enqueue_create_buffer[DType.uint8](cfg.kin[j] * 4)
+                v2_shards.read_tensor_into_ptr(nm + ".ri006_s_row", cfg.nout[j] * 4, "F32", tr_src_h.unsafe_ptr())
+                ctx.enqueue_copy(dst_buf=sr_d, src_buf=tr_src_h.create_sub_buffer[DType.uint8](0, cfg.nout[j] * 4))
+                v2_shards.read_tensor_into_ptr(nm + ".ri006_col_l2", cfg.kin[j] * 4, "F32", tr_s_src_h.unsafe_ptr())
+                ctx.enqueue_copy(dst_buf=cl_d, src_buf=tr_s_src_h.create_sub_buffer[DType.uint8](0, cfg.kin[j] * 4))
+                ctx.synchronize()
+                res_hk_u8.append(hb0^)
+                res_sk_f.append(sb0^)
+                res_srow_u8.append(sr_d^)
+                res_coll2_u8.append(cl_d^)
+            else:
+                ctx.enqueue_copy(dst_buf=tr_dst_h.create_sub_buffer[DType.uint8](0, nbytes), src_buf=tr_dst_d.create_sub_buffer[DType.uint8](0, nbytes))
+                var tr_s_dst_u8 = DeviceBuffer[DType.uint8](ctx, tr_s_dst_d.unsafe_ptr().unsafe_bitcast[UInt8](), s_bytes, owning=False)
+                ctx.enqueue_copy(dst_buf=tr_s_dst_h.create_sub_buffer[DType.uint8](0, s_bytes), src_buf=tr_s_dst_u8)
+                ctx.synchronize()
+                copy_u64_aligned(layer_pack_host[l].mut_ptr().unsafe_offset(layout.off_hole[j]), tr_dst_h.unsafe_ptr(), nbytes)
+                copy_u64_aligned(layer_pack_host[l].mut_ptr().unsafe_offset(layout.off_scales[j]), tr_s_dst_h.unsafe_ptr(), s_bytes)
+                v2_shards.read_tensor_into_ptr(nm + ".ri006_s_row", cfg.nout[j] * 4, "F32", layer_pack_host[l].mut_ptr().unsafe_offset(layout.off_srow[j]))
+                v2_shards.read_tensor_into_ptr(nm + ".ri006_col_l2", cfg.kin[j] * 4, "F32", layer_pack_host[l].mut_ptr().unsafe_offset(layout.off_coll2[j]))
+
+            var pblob = HostBlob(ctx, nbytes, prefer_pinned and all_plugs_pinned, force_pinned)
+            if not pblob.is_pinned:
+                all_plugs_pinned = False
+            v2_shards.read_tensor_into_ptr(nm + ".ri006_kmajor", nbytes, "U8", pblob.mut_ptr())
+            plugk_host.append(pblob^)
+
+    # Release transient load scratch before runtime allocations
+    _ = tr_src_h.unsafe_ptr()
+    _ = tr_src_d.unsafe_ptr()
+    _ = tr_dst_d.unsafe_ptr()
+    _ = tr_dst_h.unsafe_ptr()
+    _ = tr_s_src_h.unsafe_ptr()
+    _ = tr_s_src_d.unsafe_ptr()
+    _ = tr_s_dst_d.unsafe_ptr()
+    _ = tr_s_dst_h.unsafe_ptr()
+
+    var memlock_mode = String("cuda_hostbuffer_pinned")
+    if not all_plugs_pinned or (split.regime == 2 and (not all_fold_pinned or not emb_host_blob.is_pinned or (not cfg.tied_emb and not lm_host_blob.is_pinned))):
+        memlock_mode = "bounded_pinned_staging_160MiB"
+
+    print(
+        "GLINT Wave-2 loaded arch", cfg.arch_name,
+        "regime", split.regime,
+        "in", Float64(perf_counter_ns() - load_t0) / 1e9, "s | pool_MiB", arena.pool_total_mib,
+        "| attrib_MiB", attrib_vram_mib, "| vram_cap_MiB", split.vram_cap_mib,
+        "| rlimit_memlock_KiB", ("unlimited" if rlimit_unlim else String(rlimit_kib)),
+        "| memlock_mode", memlock_mode,
+    )
+
+    # Views for Regime 1 resident weights vs Regime 2 ring buffers
+    var emb_res = DeviceBuffer[DType.bfloat16](ctx, emb_res_dev.unsafe_ptr().unsafe_bitcast[BFloat16](), cfg.vocab_size * cfg.h_dim if split.regime == 1 else 1, owning=False)
+    var lm_res = DeviceBuffer[DType.bfloat16](
+        ctx,
+        (emb_res_dev.unsafe_ptr() if cfg.tied_emb else lm_res_dev.unsafe_ptr()).unsafe_bitcast[BFloat16](),
+        cfg.vocab_size * cfg.h_dim if split.regime == 1 else 1,
+        owning=False,
+    )
+    var fnorm = DeviceBuffer[DType.bfloat16](ctx, fnorm_u8.unsafe_ptr().unsafe_bitcast[BFloat16](), cfg.h_dim, owning=False)
+
+    var res_innorm_v = List[DeviceBuffer[DType.bfloat16]]()
+    var res_postnorm_v = List[DeviceBuffer[DType.bfloat16]]()
+    var res_hk32 = List[DeviceBuffer[DType.uint32]]()
+    var res_sk_v = List[DeviceBuffer[DType.float32]]()
+    var res_srow_v = List[DeviceBuffer[DType.float32]]()
+    var res_coll2_v = List[DeviceBuffer[DType.float32]]()
+    if split.regime == 1:
+        for l in range(cfg.n_layers):
+            res_innorm_v.append(DeviceBuffer[DType.bfloat16](ctx, res_in_norm[l].unsafe_ptr().unsafe_bitcast[BFloat16](), cfg.h_dim, owning=False))
+            res_postnorm_v.append(DeviceBuffer[DType.bfloat16](ctx, res_post_norm[l].unsafe_ptr().unsafe_bitcast[BFloat16](), cfg.h_dim, owning=False))
+            for j in range(4):
+                var i = l * 4 + j
+                var nb = cfg.nout[j] * cfg.kin[j] // 2
+                res_hk32.append(DeviceBuffer[DType.uint32](ctx, res_hk_u8[i].unsafe_ptr().unsafe_bitcast[UInt32](), nb // 4, owning=False))
+                res_sk_v.append(DeviceBuffer[DType.float32](ctx, res_sk_f[i].unsafe_ptr(), cfg.nout[j] * cfg.kin[j] // 64, owning=False))
+                res_srow_v.append(DeviceBuffer[DType.float32](ctx, res_srow_u8[i].unsafe_ptr().unsafe_bitcast[Float32](), cfg.nout[j], owning=False))
+                res_coll2_v.append(DeviceBuffer[DType.float32](ctx, res_coll2_u8[i].unsafe_ptr().unsafe_bitcast[Float32](), cfg.kin[j], owning=False))
+
+    var fold_ring_dev = List[DeviceBuffer[DType.uint8]]()
+    var fold_ring_views = List[RingLayerSlot]()
+    var v_chunk_cap = split.v_chunk if split.v_chunk < cfg.vocab_size else cfg.vocab_size
+    var lm_chunk_dev = List[DeviceBuffer[DType.uint8]]()
+    var lm_chunk_bf16 = List[DeviceBuffer[DType.bfloat16]]()
+    if split.regime == 2:
+        for _ in range(split.fold_ring_slots):
+            var rb = ctx.enqueue_create_buffer[DType.uint8](layout.total_bytes)
+            fold_ring_views.append(RingLayerSlot(ctx, rb, cfg, layout))
+            fold_ring_dev.append(rb^)
+        for _ in range(2):
+            var lb = ctx.enqueue_create_buffer[DType.uint8](v_chunk_cap * cfg.h_dim * 2)
+            lm_chunk_bf16.append(DeviceBuffer[DType.bfloat16](ctx, lb.unsafe_ptr().unsafe_bitcast[BFloat16](), v_chunk_cap * cfg.h_dim, owning=False))
+            lm_chunk_dev.append(lb^)
+
+    var x_emb_host = ctx.enqueue_create_host_buffer[DType.bfloat16](MAX_K * cfg.h_dim)
+    var x_emb_dev = ctx.enqueue_create_buffer[DType.bfloat16](MAX_K * cfg.h_dim)
+
+    var dma_stage_host = ctx.enqueue_create_host_buffer[DType.uint8](DMA_SLAB_BYTES)
+    var dma_stage_dev = ctx.enqueue_create_buffer[DType.uint8](DMA_SLAB_BYTES)
+    var max_plug_bytes = 0
+    for j in range(4):
+        var nb_j = cfg.nout[j] * cfg.kin[j] // 2
+        if nb_j > max_plug_bytes:
+            max_plug_bytes = nb_j
+    var kse_stage_bytes = max_plug_bytes if not all_plugs_pinned else 16
+    var kse_stage_hb = ctx.enqueue_create_host_buffer[DType.uint8](kse_stage_bytes)
+    var kse_stage_dev = ctx.enqueue_create_buffer[DType.uint8](kse_stage_bytes)
+    var plug_host_u8_v = List[DeviceBuffer[DType.uint8]]()
+    for i in range(cfg.n_layers * 4):
+        var jj = i & 3
+        var nb = cfg.nout[jj] * cfg.kin[jj] // 2
+        if plugk_host[i].is_pinned:
+            plug_host_u8_v.append(DeviceBuffer[DType.uint8](ctx, plugk_host[i].mut_ptr(), nb, owning=False))
+        else:
+            plug_host_u8_v.append(DeviceBuffer[DType.uint8](ctx, kse_stage_dev.unsafe_ptr(), kse_stage_bytes, owning=False))
+
+    # Build parent16 & t0b
+    var parent_h = ctx.enqueue_create_host_buffer[DType.float32](16)
+    parent_h[0] = Float32(-1.0)
+    parent_h[1] = Float32(-0.6961928009986877)
+    parent_h[2] = Float32(-0.5250730514526367)
+    parent_h[3] = Float32(-0.39491748809814453)
+    parent_h[4] = Float32(-0.28444138169288635)
+    parent_h[5] = Float32(-0.18477343022823334)
+    parent_h[6] = Float32(-0.09105003625154495)
+    parent_h[7] = Float32(0.0)
+    parent_h[8] = Float32(0.07958029955625534)
+    parent_h[9] = Float32(0.16093020141124725)
+    parent_h[10] = Float32(0.24611230194568634)
+    parent_h[11] = Float32(0.33791524171829224)
+    parent_h[12] = Float32(0.44070982933044434)
+    parent_h[13] = Float32(0.5626170039176941)
+    parent_h[14] = Float32(0.7229568362236023)
+    parent_h[15] = Float32(1.0)
+    var parent_b = ctx.enqueue_create_buffer[DType.float32](16)
+    ctx.enqueue_copy(dst_buf=parent_b, src_buf=parent_h)
+    var t0_h = ctx.enqueue_create_host_buffer[DType.float32](256)
+    for i in range(256):
+        t0_h[i] = parent_h[i // 16]
+    var t0b = ctx.enqueue_create_buffer[DType.float32](256)
+    ctx.enqueue_copy(dst_buf=t0b, src_buf=t0_h)
+
+    var half_rot = cfg.rot_dim // 2
+    var cth = ctx.enqueue_create_host_buffer[DType.float32](split.ctx_len * half_rot)
+    var sth = ctx.enqueue_create_host_buffer[DType.float32](split.ctx_len * half_rot)
+    for pos in range(split.ctx_len):
+        for i in range(half_rot):
+            var inv64 = Float64(1) / pow(cfg.rope_theta, (Float64(2) * Float64(i)) / Float64(cfg.rot_dim))
+            var a64 = Float64(pos) * inv64
+            cth[pos * half_rot + i] = bf16r(Float32(cos(a64)) * cfg.rope_scale)
+            sth[pos * half_rot + i] = bf16r(Float32(sin(a64)) * cfg.rope_scale)
+    var ct = ctx.enqueue_create_buffer[DType.float32](split.ctx_len * half_rot)
+    var st = ctx.enqueue_create_buffer[DType.float32](split.ctx_len * half_rot)
+    ctx.enqueue_copy(dst_buf=ct, src_buf=cth)
+    ctx.enqueue_copy(dst_buf=st, src_buf=sth)
+
+    # Parameterized 3-Bucket 8-Way Set-Associative CacheArena + PackedSlotCtrl + W=8 Bitset + Copy-Engine DMA Slab
+    var arena_small_u8 = ctx.enqueue_create_buffer[DType.uint8](arena.small_total_bytes)
+    var arena_med_u8 = ctx.enqueue_create_buffer[DType.uint8](arena.med_total_bytes)
+    var arena_large_u8 = ctx.enqueue_create_buffer[DType.uint8](arena.large_total_bytes)
+    var arena_small_u32 = DeviceBuffer[DType.uint32](ctx, arena_small_u8.unsafe_ptr().unsafe_bitcast[UInt32](), arena.small_total_bytes // 4, owning=False)
+    var arena_med_u32 = DeviceBuffer[DType.uint32](ctx, arena_med_u8.unsafe_ptr().unsafe_bitcast[UInt32](), arena.med_total_bytes // 4, owning=False)
+    var arena_large_u32 = DeviceBuffer[DType.uint32](ctx, arena_large_u8.unsafe_ptr().unsafe_bitcast[UInt32](), arena.large_total_bytes // 4, owning=False)
+    var bucket_u8_by_cls: List[DeviceBuffer[DType.uint8]] = [
+        DeviceBuffer[DType.uint8](ctx, arena_med_u8.unsafe_ptr(), arena.med_total_bytes, owning=False),
+        DeviceBuffer[DType.uint8](ctx, arena_small_u8.unsafe_ptr(), arena.small_total_bytes, owning=False),
+        DeviceBuffer[DType.uint8](ctx, arena_large_u8.unsafe_ptr(), arena.large_total_bytes, owning=False),
+        DeviceBuffer[DType.uint8](ctx, arena_small_u8.unsafe_ptr(), arena.small_total_bytes, owning=False),
+    ]
+
+    var slot_ctrl_dev = ctx.enqueue_create_buffer[DType.uint64](arena.total_arena_slots)
+    var w8_bitset_dev = ctx.enqueue_create_buffer[DType.uint64](arena.bitset_total_words)
+    var dma_stage_u32 = DeviceBuffer[DType.uint32](ctx, dma_stage_dev.unsafe_ptr().unsafe_bitcast[UInt32](), DMA_SLAB_BYTES // 4, owning=False)
+    var dma_desc_host = ctx.enqueue_create_host_buffer[DType.int32](DMA_MAX_DESCS * 4)
+    var dma_desc_dev = ctx.enqueue_create_buffer[DType.int32](DMA_MAX_DESCS * 4)
+
+    var d0_cap = 512
+    var d0_miss_host = ctx.enqueue_create_host_buffer[DType.int32](cfg.n_layers * 4 * d0_cap)
+    var d0_cnt_host = ctx.enqueue_create_host_buffer[DType.int32](cfg.n_layers * 4)
+    var d0_miss_dev = DeviceBuffer[DType.int32](ctx, d0_miss_host.unsafe_ptr(), cfg.n_layers * 4 * d0_cap, owning=False)
+    var d0_cnt_dev = DeviceBuffer[DType.int32](ctx, d0_cnt_host.unsafe_ptr(), cfg.n_layers * 4, owning=False)
+
+    var miss_list_host = ctx.enqueue_create_host_buffer[DType.int32](2 * cfg.max_k_in)
+    var miss_list_dev = ctx.enqueue_create_buffer[DType.int32](2 * cfg.max_k_in)
+    var miss_cnt_host = ctx.enqueue_create_host_buffer[DType.int32](4)
+    var miss_cnt_dev = ctx.enqueue_create_buffer[DType.int32](4)
+    var sel_ch_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K * cfg.max_k_in)
+    var sel_slot_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K * cfg.max_k_in)
+    var sel_cnt_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
+
+    var sel_ch_dev = ctx.enqueue_create_buffer[DType.int32](MAX_K * cfg.max_k_in)
+    var sel_slot_dev = ctx.enqueue_create_buffer[DType.int32](MAX_K * cfg.max_k_in)
+    var sel_cnt_dev = ctx.enqueue_create_buffer[DType.int32](MAX_K)
+    var union_flags_dev = ctx.enqueue_create_buffer[DType.int32](cfg.n_layers * 4 * cfg.max_k_in)
+    var pin_conflicts_host = ctx.enqueue_create_host_buffer[DType.int32](4)
+    var pin_conflicts_dev = DeviceBuffer[DType.int32](ctx, pin_conflicts_host.unsafe_ptr(), 4, owning=False)
+    var cyc_stats_host = ctx.enqueue_create_host_buffer[DType.int64](8)
+    var cyc_stats_dev = DeviceBuffer[DType.int64](ctx, cyc_stats_host.unsafe_ptr(), 8, owning=False)
+
+    var nsel_cols_host = ctx.enqueue_create_host_buffer[DType.int32](cfg.n_layers * 4 * MAX_K)
+    var w8pref_cols_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
+    var nsel_cols_dev = DeviceBuffer[DType.int32](ctx, nsel_cols_host.unsafe_ptr(), cfg.n_layers * 4 * MAX_K, owning=False)
+    var w8pref_cols_dev = DeviceBuffer[DType.int32](ctx, w8pref_cols_host.unsafe_ptr(), MAX_K, owning=False)
+
+    var tok_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
+    var tgt_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
+    var v_loss_host = ctx.enqueue_create_host_buffer[DType.float32](MAX_K)
+    var v_top1_host = ctx.enqueue_create_host_buffer[DType.int32](MAX_K)
+    var v_mrg_host = ctx.enqueue_create_host_buffer[DType.float32](MAX_K)
+    var draft_out_host = ctx.enqueue_create_host_buffer[DType.int32](4)
+
+    var tok_dev = DeviceBuffer[DType.int32](ctx, tok_host.unsafe_ptr(), MAX_K, owning=False)
+    var tgt_dev = DeviceBuffer[DType.int32](ctx, tgt_host.unsafe_ptr(), MAX_K, owning=False)
+    var v_loss_dev = DeviceBuffer[DType.float32](ctx, v_loss_host.unsafe_ptr(), MAX_K, owning=False)
+    var v_top1_dev = DeviceBuffer[DType.int32](ctx, v_top1_host.unsafe_ptr(), MAX_K, owning=False)
+    var v_mrg_dev = DeviceBuffer[DType.float32](ctx, v_mrg_host.unsafe_ptr(), MAX_K, owning=False)
+    var draft_out_dev = DeviceBuffer[DType.int32](ctx, draft_out_host.unsafe_ptr(), 4, owning=False)
+
+    var x = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.h_dim)
+    var hbf = ctx.enqueue_create_buffer[DType.bfloat16](MAX_K * cfg.h_dim)
+    var qkv = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.qkv_dim)
+    var rp = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.qkv_dim)
+    var attn = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.h_dim)
+    var attnb = ctx.enqueue_create_buffer[DType.bfloat16](MAX_K * cfg.h_dim)
+    var att_pm = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.nq * NCH)
+    var att_pd = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.nq * NCH)
+    var att_pa = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.nq * NCH * cfg.hd)
+    var proj = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.h_dim)
+    var gu = ctx.enqueue_create_buffer[DType.float32](MAX_K * 2 * cfg.inter_dim)
+    var act = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.inter_dim)
+    var actb = ctx.enqueue_create_buffer[DType.bfloat16](MAX_K * cfg.inter_dim)
+    var down = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.h_dim)
+    var lg = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.vocab_size)
+    var part_g = ctx.enqueue_create_buffer[DType.float32](MAX_K * cfg.max_part_g_per_col)
+    var part_buf = ctx.enqueue_create_buffer[DType.float32](MAX_K * KS * cfg.max_n_out)
+
+    # Float32 KV cache
+    var kv_stride_l = split.ctx_len * cfg.nkv * cfg.hd
+    var kvk = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * kv_stride_l)
+    var kvv = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * kv_stride_l)
+    var kv_k = List[DeviceBuffer[DType.float32]]()
+    var kv_v = List[DeviceBuffer[DType.float32]]()
+    for l in range(cfg.n_layers):
+        kv_k.append(DeviceBuffer[DType.float32](ctx, kvk.unsafe_ptr().unsafe_offset(l * kv_stride_l), kv_stride_l, owning=False))
+        kv_v.append(DeviceBuffer[DType.float32](ctx, kvv.unsafe_ptr().unsafe_offset(l * kv_stride_l), kv_stride_l, owning=False))
+
+    var ref_stride_l = REF_CTX * cfg.nkv * cfg.hd
+    var ref_kvk = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * ref_stride_l)
+    var ref_kvv = ctx.enqueue_create_buffer[DType.float32](cfg.n_layers * ref_stride_l)
+    var ref_kv_k = List[DeviceBuffer[DType.float32]]()
+    var ref_kv_v = List[DeviceBuffer[DType.float32]]()
+    for l in range(cfg.n_layers):
+        ref_kv_k.append(DeviceBuffer[DType.float32](ctx, ref_kvk.unsafe_ptr().unsafe_offset(l * ref_stride_l), ref_stride_l, owning=False))
+        ref_kv_v.append(DeviceBuffer[DType.float32](ctx, ref_kvv.unsafe_ptr().unsafe_offset(l * ref_stride_l), ref_stride_l, owning=False))
+    var kv_rel_err_host = ctx.enqueue_create_host_buffer[DType.float32](gen_steps)
+    var kv_rel_err_dev = DeviceBuffer[DType.float32](ctx, kv_rel_err_host.unsafe_ptr(), gen_steps, owning=False)
+
+    var xin_c: List[DeviceBuffer[DType.bfloat16]] = [
+        DeviceBuffer[DType.bfloat16](ctx, hbf.unsafe_ptr(), MAX_K * cfg.h_dim, owning=False),
+        DeviceBuffer[DType.bfloat16](ctx, attnb.unsafe_ptr(), MAX_K * cfg.h_dim, owning=False),
+        DeviceBuffer[DType.bfloat16](ctx, hbf.unsafe_ptr(), MAX_K * cfg.h_dim, owning=False),
+        DeviceBuffer[DType.bfloat16](ctx, actb.unsafe_ptr(), MAX_K * cfg.inter_dim, owning=False),
+    ]
+    var yout_c: List[DeviceBuffer[DType.float32]] = [
+        DeviceBuffer[DType.float32](ctx, qkv.unsafe_ptr(), MAX_K * cfg.qkv_dim, owning=False),
+        DeviceBuffer[DType.float32](ctx, proj.unsafe_ptr(), MAX_K * cfg.h_dim, owning=False),
+        DeviceBuffer[DType.float32](ctx, gu.unsafe_ptr(), MAX_K * 2 * cfg.inter_dim, owning=False),
+        DeviceBuffer[DType.float32](ctx, down.unsafe_ptr(), MAX_K * cfg.h_dim, owning=False),
+    ]
+
+    var k_init_u64 = ctx.compile_function[init_u64_buf[MutUntrackedOrigin]]()
+    var k_init_i32 = ctx.compile_function[init_i32_buf[MutUntrackedOrigin]]()
+    var k_embed_m = ctx.compile_function[embed_gather_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_bf16_f32 = ctx.compile_function[bf16_to_f32_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_norm_m = ctx.compile_function[rms_norm_block_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_rope_m = ctx.compile_function[rope_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_kv_m = ctx.compile_function[kv_write_m[ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_attp_m = ctx.compile_function[attention_split_partial_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_attc_m = ctx.compile_function[attention_split_combine_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_res_m = ctx.compile_function[residual_add_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_swi_m = ctx.compile_function[swiglu_m[ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_gkm_m = ctx.compile_function[glint_gemv_km_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_gkc_m = ctx.compile_function[gemv_km_combine_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_gkmu4 = ctx.compile_function[glint_gemv_km_u[4, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_gkc1 = ctx.compile_function[gemv_km_combine[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_draft_end = ctx.compile_function[draft_argmax_margin[ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_d0_miss = ctx.compile_function[record_draft0_misses_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_scatter_dma = ctx.compile_function[scatter_dma_slab_to_arena_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_sel_pin = ctx.compile_function[select_resolve_and_pin_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_patch_slots = ctx.compile_function[resolve_patched_slots_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_upd_w8 = ctx.compile_function[update_w8_bitset_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_corr_hyb = ctx.compile_function[apply_corr_hybrid_m[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_comb_m = ctx.compile_function[combine_corr_m[ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_kv_vel = ctx.compile_function[kv_velocity_reduce_kernel[ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_lg_m = ctx.compile_function[logits_warp_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_ce_m = ctx.compile_function[ce_argmax_block_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin, MutUntrackedOrigin]]()
+    var k_mrg_m = ctx.compile_function[margin_block_m[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]]()
+
+    # Helper: reset CacheArena, bitset, union_flags
+    def reset_arena() raises {
+        imm ctx, imm k_init_u64, imm k_init_i32, imm slot_ctrl_dev, imm w8_bitset_dev,
+        imm union_flags_dev, imm arena, imm cfg, imm pin_conflicts_host,
+    }:
+        ctx.enqueue_function(k_init_u64, slot_ctrl_dev, EMPTY_CTRL_WORD, Int32(arena.total_arena_slots), grid_dim=ceildiv(arena.total_arena_slots, 256), block_dim=256)
+        ctx.enqueue_function(k_init_u64, w8_bitset_dev, UInt64(0), Int32(arena.bitset_total_words), grid_dim=ceildiv(arena.bitset_total_words, 256), block_dim=256)
+        ctx.enqueue_function(k_init_i32, union_flags_dev, Int32(0), Int32(cfg.n_layers * 4 * cfg.max_k_in), grid_dim=ceildiv(cfg.n_layers * 4 * cfg.max_k_in, 256), block_dim=256)
+        pin_conflicts_host[0] = 0
+        ctx.synchronize()
+
+    reset_arena()
+
+    # Helper: enqueue Regime 2 fold slice prefetch onto fold_dma_ctx
+    var fold_slot_used = List[Bool]()
+    for _ in range(split.fold_ring_slots):
+        fold_slot_used.append(False)
+    var lm_buf_used = List[Bool]()
+    for _ in range(2):
+        lm_buf_used.append(False)
+
+    def prefetch_fold_layer(lr_idx: Int, mut fold_h2d_acc: Int64) raises {
+        imm split, mut fold_slot_used, imm fold_dma_ctx, imm ev_fold_consumed,
+        imm fold_ring_dev, imm layer_pack_host, imm layout, imm fold_stage_hb, imm ev_fold_ready,
+    }:
+        var r_slots = split.fold_ring_slots
+        var slot = lr_idx % r_slots
+        if fold_slot_used[slot]:
+            fold_dma_ctx.stream().enqueue_wait_for(ev_fold_consumed[slot])
+        dma_h2d_blob(
+            fold_dma_ctx,
+            fold_ring_dev[slot],
+            layer_pack_host[lr_idx],
+            0,
+            layout.total_bytes,
+            fold_stage_hb,
+            STAGED_COPY_CHUNK_BYTES,
+        )
+        fold_dma_ctx.stream().record_event(ev_fold_ready[slot])
+        fold_slot_used[slot] = True
+        fold_h2d_acc += Int64(layout.total_bytes)
+
+    # Helper: host-gather embed_tokens in Regime 2 or device-gather in Regime 1
+    def run_embed(m_cols: Int, tok_offset_in_host: Int) raises {
+        imm split, imm ctx, imm ks, imm k_embed_m, imm k_bf16_f32, imm emb_res,
+        imm tok_dev, imm tok_host, imm x, imm cfg, imm x_emb_host, imm x_emb_dev,
+        imm emb_host_blob, imm ev_dma_done,
+    }:
+        if split.regime == 1:
+            var tok_slice = DeviceBuffer[DType.int32](ctx, tok_dev.unsafe_ptr().unsafe_offset(tok_offset_in_host), m_cols, owning=False)
+            ks.enqueue_function(k_embed_m, emb_res, tok_slice, x, Int32(cfg.h_dim), Int32(m_cols), grid_dim=ceildiv(m_cols * cfg.h_dim, 256), block_dim=256)
+        else:
+            var row_bytes_e = cfg.h_dim * 2
+            var x_emb_u8_ptr = x_emb_host.unsafe_ptr().unsafe_bitcast[UInt8]()
+            var emb_src_ptr = emb_host_blob.imm_ptr()
+            for col in range(m_cols):
+                var t_id = Int(tok_host[tok_offset_in_host + col])
+                copy_u64_aligned(
+                    x_emb_u8_ptr.unsafe_offset(col * row_bytes_e),
+                    emb_src_ptr.unsafe_offset(t_id * row_bytes_e),
+                    row_bytes_e,
+                )
+            var x_emb_sub_h = x_emb_host.create_sub_buffer[DType.bfloat16](0, m_cols * cfg.h_dim)
+            var x_emb_sub_d = x_emb_dev.create_sub_buffer[DType.bfloat16](0, m_cols * cfg.h_dim)
+            ks.synchronize()
+            ctx.enqueue_copy(dst_buf=x_emb_sub_d, src_buf=x_emb_sub_h)
+            ctx.stream().record_event(ev_dma_done)
+            ks.enqueue_wait_for(ev_dma_done)
+            ks.enqueue_function(k_bf16_f32, x_emb_dev, x, Int32(m_cols * cfg.h_dim), grid_dim=ceildiv(m_cols * cfg.h_dim, 256), block_dim=256)
+
+    # Helper: compute logits (chunked double-buffered in Regime 2, resident in Regime 1)
+    def run_logits(m_cols: Int, mut fold_h2d_acc: Int64) raises {
+        imm split, imm cfg, imm v_chunk_cap, imm ctx, imm ks, imm k_lg_m, imm lm_res,
+        imm hbf, imm lg, mut lm_buf_used, imm fold_dma_ctx, imm ev_lm_consumed,
+        imm ev_lm_ready, imm lm_chunk_dev, imm lm_chunk_bf16, imm emb_host_blob,
+        imm lm_host_blob, imm lm_stage_hb,
+    }:
+        var ntiles = ceildiv(m_cols, BCOL)
+        if split.regime == 1:
+            var v_off = 0
+            while v_off < cfg.vocab_size:
+                var v_len = v_chunk_cap if (v_off + v_chunk_cap <= cfg.vocab_size) else (cfg.vocab_size - v_off)
+                var lm_view = DeviceBuffer[DType.bfloat16](ctx, lm_res.unsafe_ptr().unsafe_offset(v_off * cfg.h_dim), v_len * cfg.h_dim, owning=False)
+                ks.enqueue_function(
+                    k_lg_m, hbf, lm_view, lg,
+                    Int32(cfg.h_dim), Int32(cfg.vocab_size), Int32(v_off), Int32(v_len), Int32(m_cols),
+                    grid_dim=(ceildiv(v_len, 4), ntiles), block_dim=128,
+                )
+                v_off += v_len
+        else:
+            var n_vc = ceildiv(cfg.vocab_size, v_chunk_cap)
+            def queue_vc(vc_idx: Int, mut fh_acc: Int64) raises {
+                imm v_chunk_cap, imm cfg, mut lm_buf_used, imm fold_dma_ctx, imm ev_lm_consumed,
+                imm ev_lm_ready, imm lm_chunk_dev, imm emb_host_blob,
+                imm lm_host_blob, imm lm_stage_hb,
+            }:
+                var buf = vc_idx & 1
+                var v_off = vc_idx * v_chunk_cap
+                var v_len = v_chunk_cap if (v_off + v_chunk_cap <= cfg.vocab_size) else (cfg.vocab_size - v_off)
+                var nbytes_c = v_len * cfg.h_dim * 2
+                if lm_buf_used[buf]:
+                    fold_dma_ctx.stream().enqueue_wait_for(ev_lm_consumed[buf])
+                if cfg.tied_emb:
+                    dma_h2d_blob(fold_dma_ctx, lm_chunk_dev[buf], emb_host_blob, v_off * cfg.h_dim * 2, nbytes_c, lm_stage_hb, STAGED_COPY_CHUNK_BYTES)
+                else:
+                    dma_h2d_blob(fold_dma_ctx, lm_chunk_dev[buf], lm_host_blob, v_off * cfg.h_dim * 2, nbytes_c, lm_stage_hb, STAGED_COPY_CHUNK_BYTES)
+                fold_dma_ctx.stream().record_event(ev_lm_ready[buf])
+                lm_buf_used[buf] = True
+                fh_acc += Int64(nbytes_c)
+
+            var pre_vc = 2 if n_vc >= 2 else n_vc
+            for vc in range(pre_vc):
+                queue_vc(vc, fold_h2d_acc)
+            for vc in range(n_vc):
+                var buf = vc & 1
+                var v_off = vc * v_chunk_cap
+                var v_len = v_chunk_cap if (v_off + v_chunk_cap <= cfg.vocab_size) else (cfg.vocab_size - v_off)
+                ks.enqueue_wait_for(ev_lm_ready[buf])
+                ks.enqueue_function(
+                    k_lg_m, hbf, lm_chunk_bf16[buf], lg,
+                    Int32(cfg.h_dim), Int32(cfg.vocab_size), Int32(v_off), Int32(v_len), Int32(m_cols),
+                    grid_dim=(ceildiv(v_len, 4), ntiles), block_dim=128,
+                )
+                ks.record_event(ev_lm_consumed[buf])
+                if vc + 2 < n_vc:
+                    queue_vc(vc + 2, fold_h2d_acc)
+
+    # Helper: batched pre-verify Copy-Engine DMA + slot patching for missing cycle-union channels of linear i_lin
+    def batch_dma_and_patch(
+        i_lin: Int, m_cols: Int, cyc_seq_base: UInt32, a_seq: UInt32, u_stamp: Int32,
+        mut dma_bytes_acc: Int64, mut dma_wall_ns_acc: Int,
+    ) raises {
+        imm cfg, imm arena, imm ctx, imm ks, imm miss_cnt_host, imm miss_cnt_dev,
+        imm miss_list_host, imm miss_list_dev, imm plugk_host, imm dma_stage_host,
+        imm dma_stage_dev, imm dma_stage_u32, imm dma_desc_host, imm dma_desc_dev,
+        imm ev_dma_done, imm k_scatter_dma, imm slot_ctrl_dev, imm arena_small_u32,
+        imm arena_med_u32, imm arena_large_u32, imm pin_conflicts_dev, imm k_patch_slots,
+        imm sel_ch_dev, imm sel_cnt_dev, imm sel_slot_dev, imm union_flags_dev, imm cyc_stats_dev,
+    }:
+        var t_p0 = perf_counter_ns()
+        var cls = i_lin & 3
+        var rb = cfg.row_b[cls]
+        var ns = arena.sets_large if cls == 2 else arena.sets_small_med
+        var cb = arena.ctrl_base(i_lin)
+        var bbase = arena.bucket_slot_base(i_lin)
+
+        ks.synchronize()
+        var mc_sub_h = miss_cnt_host.create_sub_buffer[DType.int32](0, 1)
+        var mc_sub_d = miss_cnt_dev.create_sub_buffer[DType.int32](0, 1)
+        ctx.enqueue_copy(dst_buf=mc_sub_h, src_buf=mc_sub_d)
+        ctx.synchronize()
+        var nm = Int(miss_cnt_host[0])
+        if nm <= 0:
+            dma_wall_ns_acc += Int(perf_counter_ns() - t_p0)
+            return
+
+        if nm > cfg.max_k_in:
+            nm = cfg.max_k_in
+        var ml_sub_h = miss_list_host.create_sub_buffer[DType.int32](0, nm * 2)
+        var ml_sub_d = miss_list_dev.create_sub_buffer[DType.int32](0, nm * 2)
+        ctx.enqueue_copy(dst_buf=ml_sub_h, src_buf=ml_sub_d)
+        ctx.synchronize()
+
+        var src_plug_ptr = plugk_host[i_lin].imm_ptr()
+        var idx_m = 0
+        while idx_m < nm:
+            var slab_used = 0
+            var desc_cnt = 0
+            while idx_m < nm and slab_used + rb <= DMA_SLAB_BYTES and desc_cnt < DMA_MAX_DESCS:
+                var ch_m = Int(miss_list_host[idx_m * 2 + 1])
+                copy_u64_aligned(
+                    dma_stage_host.unsafe_ptr().unsafe_offset(slab_used),
+                    src_plug_ptr.unsafe_offset(ch_m * rb),
+                    rb,
+                )
+                dma_desc_host[desc_cnt * 4 + 0] = Int32(i_lin)
+                dma_desc_host[desc_cnt * 4 + 1] = Int32(ch_m)
+                dma_desc_host[desc_cnt * 4 + 2] = Int32(slab_used)
+                dma_desc_host[desc_cnt * 4 + 3] = Int32(rb)
+                slab_used += rb
+                desc_cnt += 1
+                idx_m += 1
+            if desc_cnt > 0:
+                var sv = dma_stage_host.create_sub_buffer[DType.uint8](0, slab_used)
+                var dv = dma_stage_dev.create_sub_buffer[DType.uint8](0, slab_used)
+                var dsv = dma_desc_host.create_sub_buffer[DType.int32](0, desc_cnt * 4)
+                var ddv = dma_desc_dev.create_sub_buffer[DType.int32](0, desc_cnt * 4)
+                ctx.enqueue_copy(dst_buf=dv, src_buf=sv)
+                ctx.enqueue_copy(dst_buf=ddv, src_buf=dsv)
+                ctx.stream().record_event(ev_dma_done)
+                ks.enqueue_wait_for(ev_dma_done)
+                ks.enqueue_function(
+                    k_scatter_dma, dma_desc_dev, dma_stage_u32, slot_ctrl_dev,
+                    arena_small_u32, arena_med_u32, arena_large_u32, pin_conflicts_dev,
+                    Int32(arena.sets_small_med), Int32(arena.sets_large),
+                    cyc_seq_base - UInt32(1), a_seq,
+                    grid_dim=desc_cnt, block_dim=128,
+                )
+                ks.synchronize()
+                dma_bytes_acc += Int64(slab_used)
+
+        ks.enqueue_function(
+            k_patch_slots, sel_ch_dev, sel_cnt_dev, slot_ctrl_dev, sel_slot_dev,
+            union_flags_dev, cyc_stats_dev,
+            Int32(cfg.max_k_in), Int32(rb), Int32(i_lin),
+            Int32(ns), Int32(cb), Int32(bbase),
+            a_seq, u_stamp,
+            grid_dim=m_cols, block_dim=256,
+        )
+        dma_wall_ns_acc += Int(perf_counter_ns() - t_p0)
+
+    # Helper: run one full forward pass of all n_layers (draft/prefill/verify/refkv)
+    def run_all_layers(
+        m_cols: Int,
+        q_base: Int,
+        is_draft: Bool,
+        is_d0: Bool,
+        record_kv: Bool,
+        use_ref_kv: Bool,
+        use_plug: Bool,
+        bypass_cache: Int,
+        cyc_seq_base: UInt32,
+        u_stamp: Int32,
+        mut fold_h2d_acc: Int64,
+        mut plug_dma_acc: Int64,
+        mut plug_dma_ns_acc: Int,
+    ) raises {
+        imm split, imm cfg, imm arena, imm ctx, imm ks, imm ev_fold_ready, imm ev_fold_consumed,
+        imm res_innorm_v, imm res_postnorm_v, imm fold_ring_views, imm ref_kv_k, imm ref_kv_v,
+        imm kv_k, imm kv_v, imm res_hk32, imm res_sk_v, imm res_srow_v, imm res_coll2_v,
+        imm k_norm_m, imm x, imm hbf, imm k_rope_m, imm qkv, imm ct, imm st, imm rp,
+        imm k_kv_m, imm k_attp_m, imm att_pm, imm att_pd, imm att_pa, imm k_attc_m, imm attn, imm attnb,
+        imm k_res_m, imm proj, imm k_swi_m, imm gu, imm act, imm actb, imm down,
+        imm policy, imm k_floor_l, imm k_ref_l, imm k_d0_miss, imm xin_c, imm slot_ctrl_dev,
+        imm d0_miss_dev, imm d0_cnt_dev, imm d0_cap, imm k_gkmu4, imm t0b, imm part_g, imm k_gkc1,
+        imm yout_c, imm k_gkm_m, imm parent_b, imm k_gkc_m, imm nsel_cols_host,
+        imm k_init_i32, imm miss_cnt_dev, imm k_sel_pin, imm w8pref_cols_dev, imm w8_bitset_dev,
+        imm sel_ch_dev, imm sel_slot_dev, imm sel_cnt_dev, imm union_flags_dev, imm cyc_stats_dev,
+        imm miss_list_dev, imm k_upd_w8, imm plugk_host, imm sel_cnt_host, imm sel_ch_host,
+        imm sel_slot_host, imm kse_stage_hb, imm kse_stage_dev, imm kse_stage_bytes, imm k_corr_hyb,
+        imm bucket_u8_by_cls, imm plug_host_u8_v, imm part_buf, imm k_comb_m,
+        mut prefetch_fold_layer, imm batch_dma_and_patch,
+    }:
+        var ntiles = ceildiv(m_cols, BCOL)
+        if split.regime == 2:
+            var pre_r = split.fold_ring_slots if split.fold_ring_slots < cfg.n_layers else cfg.n_layers
+            for r_i in range(pre_r):
+                prefetch_fold_layer(r_i, fold_h2d_acc)
+
+        for lr in range(cfg.n_layers):
+            var slot = lr % split.fold_ring_slots
+            if split.regime == 2:
+                ks.enqueue_wait_for(ev_fold_ready[slot])
+
+            var lr_innorm = res_innorm_v[lr] if split.regime == 1 else fold_ring_views[slot].in_norm
+            var lr_postnorm = res_postnorm_v[lr] if split.regime == 1 else fold_ring_views[slot].post_norm
+            var kv_k_lr = ref_kv_k[lr] if use_ref_kv else kv_k[lr]
+            var kv_v_lr = ref_kv_v[lr] if use_ref_kv else kv_v[lr]
+
+            for c in range(4):
+                var i_lin = lr * 4 + c
+                var n = cfg.nout[c]
+                var kd = cfg.kin[c]
+                var ksg = cfg.splits_c[c]
+                var hk_v = res_hk32[i_lin] if split.regime == 1 else fold_ring_views[slot].hk32[c]
+                var sk_bv = res_sk_v[i_lin] if split.regime == 1 else fold_ring_views[slot].sk_v[c]
+                var sr_bv = res_srow_v[i_lin] if split.regime == 1 else fold_ring_views[slot].srow_v[c]
+                var cl_bv = res_coll2_v[i_lin] if split.regime == 1 else fold_ring_views[slot].coll2_v[c]
+
+                if c == 0:
+                    ks.enqueue_function(k_norm_m, x, lr_innorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_cols, block_dim=256)
+                elif c == 1:
+                    ks.enqueue_function(
+                        k_rope_m, qkv, ct, st, rp,
+                        Int32(cfg.qkv_dim), Int32(cfg.nq), Int32(cfg.nkv), Int32(cfg.hd), Int32(cfg.rot_dim),
+                        Int32(q_base), Int32(m_cols),
+                        grid_dim=ceildiv(m_cols * cfg.qkv_dim, 256), block_dim=256,
+                    )
+                    if record_kv:
+                        ks.enqueue_function(
+                            k_kv_m, rp, kv_k_lr, kv_v_lr,
+                            Int32(cfg.qkv_dim), Int32(cfg.nq), Int32(cfg.nkv), Int32(cfg.hd),
+                            Int32(q_base), Int32(m_cols),
+                            grid_dim=ceildiv(m_cols * cfg.nkv * cfg.hd, 256), block_dim=256,
+                        )
+                    ks.enqueue_function(
+                        k_attp_m, rp, kv_k_lr, kv_v_lr, att_pm, att_pd, att_pa,
+                        Int32(cfg.qkv_dim), Int32(cfg.nq), Int32(cfg.nkv), Int32(cfg.hd), Int32(cfg.gqa_group),
+                        Int32(q_base),
+                        grid_dim=(NCH, cfg.nq, m_cols), block_dim=128,
+                    )
+                    ks.enqueue_function(
+                        k_attc_m, att_pm, att_pd, att_pa, attn, attnb,
+                        Int32(cfg.nq), Int32(cfg.hd),
+                        grid_dim=(cfg.nq, m_cols), block_dim=128,
+                    )
+                elif c == 2:
+                    ks.enqueue_function(k_res_m, proj, x, Int32(cfg.h_dim), Int32(m_cols), grid_dim=ceildiv(m_cols * cfg.h_dim, 256), block_dim=256)
+                    ks.enqueue_function(k_norm_m, x, lr_postnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_cols, block_dim=256)
+                else:
+                    ks.enqueue_function(k_swi_m, gu, act, actb, Int32(cfg.inter_dim), Int32(m_cols), grid_dim=ceildiv(m_cols * cfg.inter_dim, 256), block_dim=256)
+
+                if is_draft:
+                    if is_d0 and bypass_cache == 0:
+                        var ns_d = arena.sets_large if c == 2 else arena.sets_small_med
+                        var d0_target = k_floor_l[i_lin] if policy == "s78" else k_ref_l[i_lin]
+                        ks.enqueue_function(
+                            k_d0_miss, xin_c[c], cl_bv, slot_ctrl_dev,
+                            d0_miss_dev, d0_cnt_dev,
+                            Int32(kd), Int32(d0_target), Int32(arena.ctrl_base(i_lin)),
+                            Int32(ns_d), Int32(i_lin), Int32(d0_cap),
+                            grid_dim=1, block_dim=SB,
+                        )
+                    ks.enqueue_function(k_gkmu4, hk_v, sk_bv, t0b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(ksg), grid_dim=(ceildiv(n // 8, GTB), ksg), block_dim=GTB)
+                    ks.enqueue_function(k_gkc1, part_g, yout_c[c], Int32(n), Int32(ksg), grid_dim=ceildiv(n, 128), block_dim=128)
+                else:
+                    ks.enqueue_function(k_gkm_m, hk_v, sk_bv, parent_b, xin_c[c], part_g, Int32(n), Int32(kd), Int32(ksg), Int32(m_cols), grid_dim=(ceildiv(n // 8, GTB), ksg, ntiles), block_dim=GTB)
+                    ks.enqueue_function(k_gkc_m, part_g, yout_c[c], Int32(n), Int32(ksg), grid_dim=(ceildiv(n, 128), m_cols), block_dim=128)
+
+                if use_plug:
+                    var nsel_v = DeviceBuffer[DType.int32](ctx, nsel_cols_host.unsafe_ptr().unsafe_offset(i_lin * MAX_K), MAX_K, owning=False)
+                    var a_seq = cyc_seq_base + UInt32(i_lin * 2 + 1)
+                    var ns = arena.sets_large if c == 2 else arena.sets_small_med
+                    var cb = arena.ctrl_base(i_lin)
+                    var bbase = arena.bucket_slot_base(i_lin)
+                    var lwoff = arena.bitset_word_off(i_lin)
+                    if bypass_cache == 0:
+                        ks.enqueue_function(k_init_i32, miss_cnt_dev, Int32(0), Int32(1), grid_dim=1, block_dim=1)
+                    ks.enqueue_function(
+                        k_sel_pin, xin_c[c], cl_bv, nsel_v, w8pref_cols_dev,
+                        w8_bitset_dev, slot_ctrl_dev, sel_ch_dev, sel_slot_dev, sel_cnt_dev,
+                        union_flags_dev, cyc_stats_dev, miss_list_dev, miss_cnt_dev,
+                        Int32(kd), Int32(cfg.max_k_in), Int32(cfg.row_b[c]), Int32(i_lin),
+                        Int32(ns), Int32(cb), Int32(bbase),
+                        Int32(lwoff), Int32(arena.bitset_words_per_plane),
+                        cyc_seq_base, a_seq, u_stamp, Int32(bypass_cache),
+                        grid_dim=m_cols, block_dim=SB,
+                    )
+                    if not use_ref_kv:
+                        var w8_m = m_cols if m_cols <= 8 else 8
+                        var w8_off = (m_cols - 8) if m_cols > 8 else 0
+                        ks.enqueue_function(
+                            k_upd_w8, sel_ch_dev, sel_cnt_dev, w8_bitset_dev,
+                            Int32(kd), Int32(cfg.max_k_in), Int32(lwoff), Int32(arena.bitset_words_per_plane),
+                            Int32(q_base), Int32(w8_off),
+                            grid_dim=w8_m, block_dim=256,
+                        )
+                    if bypass_cache == 0:
+                        batch_dma_and_patch(i_lin, m_cols, cyc_seq_base, a_seq, u_stamp, plug_dma_acc, plug_dma_ns_acc)
+
+                    if not plugk_host[i_lin].is_pinned:
+                        # Staged fallback for any remaining slot == -1 (e.g. bypass_cache=1 or pin_conflicts) when plugk_host is non-pinned
+                        ks.synchronize()
+                        var rb_s = cfg.row_b[c]
+                        var sc_sub_h = sel_cnt_host.create_sub_buffer[DType.int32](0, m_cols)
+                        var sc_sub_d = sel_cnt_dev.create_sub_buffer[DType.int32](0, m_cols)
+                        var sch_sub_h = sel_ch_host.create_sub_buffer[DType.int32](0, m_cols * cfg.max_k_in)
+                        var sch_sub_d = sel_ch_dev.create_sub_buffer[DType.int32](0, m_cols * cfg.max_k_in)
+                        var ssl_sub_h = sel_slot_host.create_sub_buffer[DType.int32](0, m_cols * cfg.max_k_in)
+                        var ssl_sub_d = sel_slot_dev.create_sub_buffer[DType.int32](0, m_cols * cfg.max_k_in)
+                        ctx.enqueue_copy(dst_buf=sc_sub_h, src_buf=sc_sub_d)
+                        ctx.enqueue_copy(dst_buf=sch_sub_h, src_buf=sch_sub_d)
+                        ctx.enqueue_copy(dst_buf=ssl_sub_h, src_buf=ssl_sub_d)
+                        ctx.synchronize()
+                        var st_idx = 0
+                        var src_p_st = plugk_host[i_lin].imm_ptr()
+                        var seen_ch_st = List[Int]()
+                        seen_ch_st.resize(kd, -1)
+                        for col_s in range(m_cols):
+                            var cnt_s = Int(sel_cnt_host[col_s])
+                            var cb_s = col_s * cfg.max_k_in
+                            for ii in range(cnt_s):
+                                if Int(sel_slot_host[cb_s + ii]) == -1:
+                                    var ch_s = Int(sel_ch_host[cb_s + ii])
+                                    var assigned = seen_ch_st[ch_s]
+                                    if assigned < 0:
+                                        if (st_idx + 1) * rb_s > kse_stage_bytes:
+                                            raise Error("kse_stage_dev overflow in staged bypass mode")
+                                        copy_u64_aligned(
+                                            kse_stage_hb.unsafe_ptr().unsafe_offset(st_idx * rb_s),
+                                            src_p_st.unsafe_offset(ch_s * rb_s),
+                                            rb_s,
+                                        )
+                                        assigned = st_idx
+                                        seen_ch_st[ch_s] = assigned
+                                        st_idx += 1
+                                    sel_slot_host[cb_s + ii] = Int32(-2 - assigned)
+                        if st_idx > 0:
+                            var kh_v = kse_stage_hb.create_sub_buffer[DType.uint8](0, st_idx * rb_s)
+                            var kd_v = kse_stage_dev.create_sub_buffer[DType.uint8](0, st_idx * rb_s)
+                            ctx.enqueue_copy(dst_buf=kd_v, src_buf=kh_v)
+                            ctx.enqueue_copy(dst_buf=ssl_sub_d, src_buf=ssl_sub_h)
+                            ctx.synchronize()
+
+                    ks.enqueue_function(
+                        k_corr_hyb, sr_bv, xin_c[c], sel_ch_dev, sel_slot_dev, sel_cnt_dev,
+                        bucket_u8_by_cls[c], plug_host_u8_v[i_lin], part_buf,
+                        Int32(n), Int32(kd), Int32(cfg.max_k_in),
+                        grid_dim=(ceildiv(n, 128), KS, m_cols), block_dim=128,
+                    )
+                    ks.enqueue_function(k_comb_m, part_buf, yout_c[c], Int32(n), grid_dim=(ceildiv(n, 128), m_cols), block_dim=128)
+            ks.enqueue_function(k_res_m, down, x, Int32(cfg.h_dim), Int32(m_cols), grid_dim=ceildiv(m_cols * cfg.h_dim, 256), block_dim=256)
+
+            if split.regime == 2:
+                ks.record_event(ev_fold_consumed[slot])
+                var next_lr = lr + split.fold_ring_slots
+                if next_lr < cfg.n_layers:
+                    prefetch_fold_layer(next_lr, fold_h2d_acc)
+
+    # =========================================================================
+    # SELF-TEST SUITE: BANG_BANG_REJECTION + EVICTION_NEGATIVE_CONTROL + CACHE_BIT_EXACT
+    # =========================================================================
+    var exit_code_at_end = 0
+    if run_self_test or inject_stale_cache:
+        print("=== Running Wave-2 GPU Self-Test Suite (EVICTION_NEGATIVE_CONTROL + CACHE_BIT_EXACT + Batched DMA) ===")
+        var caught_zero = False
+        var caught_one = False
+        try:
+            _ = check_interior_share(0.0, 0.5, 0.75, cfg.h_dim, cfg.h_dim // 2, 0)
+        except e0:
+            if "BANG_BANG_REJECTION" in String(e0):
+                caught_zero = True
+        try:
+            _ = check_interior_share(0.08, 0.5, 1.0, cfg.h_dim, cfg.h_dim // 2, 0)
+        except e1:
+            if "BANG_BANG_REJECTION" in String(e1):
+                caught_one = True
+        if not (caught_zero and caught_one):
+            raise Error("BANG_BANG_REJECTION self-check failed")
+        print("[1/3] BANG_BANG_REJECTION PASS: interior shares verified, 0.0/1.0 rejected")
+
+        # 2. EVICTION_NEGATIVE_CONTROL
+        var coll9 = List[Int]()
+        for ch_cand in range(cfg.h_dim):
+            if hash_set_idx(ch_cand, arena.sets_small_med) == 0:
+                coll9.append(ch_cand)
+                if len(coll9) == 9:
+                    break
+        if len(coll9) < 9:
+            raise Error("expected >= 9 channels colliding on set 0")
+
+        var rb0 = cfg.med_row_bytes
+        for w in range(9):
+            var ch = coll9[w]
+            copy_u64_aligned(
+                dma_stage_host.unsafe_ptr().unsafe_offset(w * rb0),
+                plugk_host[0].imm_ptr().unsafe_offset(ch * rb0),
+                rb0,
+            )
+            dma_desc_host[w * 4 + 0] = 0
+            dma_desc_host[w * 4 + 1] = Int32(ch)
+            dma_desc_host[w * 4 + 2] = Int32(w * rb0)
+            dma_desc_host[w * 4 + 3] = Int32(rb0)
+        ctx.enqueue_copy(dst_buf=dma_stage_dev, src_buf=dma_stage_host)
+        ctx.enqueue_copy(dst_buf=dma_desc_dev, src_buf=dma_desc_host)
+        ctx.synchronize()
+
+        pin_conflicts_host[0] = 0
+        for w_ins in range(8):
+            var desc_w_view = DeviceBuffer[DType.int32](ctx, dma_desc_dev.unsafe_ptr().unsafe_offset(w_ins * 4), 4, owning=False)
+            ctx.enqueue_function(
+                k_scatter_dma, desc_w_view, dma_stage_u32, slot_ctrl_dev,
+                arena_small_u32, arena_med_u32, arena_large_u32, pin_conflicts_dev,
+                Int32(arena.sets_small_med), Int32(arena.sets_large),
+                UInt32(49), UInt32(50), grid_dim=1, block_dim=128,
+            )
+        ctx.synchronize()
+        var desc9_view = DeviceBuffer[DType.int32](ctx, dma_desc_dev.unsafe_ptr().unsafe_offset(8 * 4), 4, owning=False)
+        ctx.enqueue_function(
+            k_scatter_dma, desc9_view, dma_stage_u32, slot_ctrl_dev,
+            arena_small_u32, arena_med_u32, arena_large_u32, pin_conflicts_dev,
+            Int32(arena.sets_small_med), Int32(arena.sets_large),
+            UInt32(49), UInt32(50), grid_dim=1, block_dim=128,
+        )
+        ctx.synchronize()
+        if Int(pin_conflicts_host[0]) != 1:
+            raise Error("EVICTION_NEGATIVE_CONTROL failed: expected pin_conflict == 1, got " + String(pin_conflicts_host[0]))
+
+        var xin0_1 = DeviceBuffer[DType.bfloat16](ctx, hbf.unsafe_ptr(), cfg.h_dim, owning=False)
+        var sel_ch_1 = DeviceBuffer[DType.int32](ctx, sel_ch_dev.unsafe_ptr(), cfg.max_k_in, owning=False)
+        var sel_slot_1 = DeviceBuffer[DType.int32](ctx, sel_slot_dev.unsafe_ptr(), cfg.max_k_in, owning=False)
+        var sel_cnt_1 = DeviceBuffer[DType.int32](ctx, sel_cnt_dev.unsafe_ptr(), 1, owning=False)
+        var yout0_1 = DeviceBuffer[DType.float32](ctx, qkv.unsafe_ptr(), cfg.qkv_dim, owning=False)
+        var x_test_h = ctx.enqueue_create_host_buffer[DType.bfloat16](cfg.h_dim)
+        for j_x in range(cfg.h_dim):
+            x_test_h[j_x] = Float32(0.01 * Float64((j_x % 37) - 18)).cast[DType.bfloat16]()
+        ctx.enqueue_copy(dst_buf=xin0_1, src_buf=x_test_h)
+        var sch_h = ctx.enqueue_create_host_buffer[DType.int32](cfg.max_k_in)
+        var ssl_hit_h = ctx.enqueue_create_host_buffer[DType.int32](cfg.max_k_in)
+        var ssl_kse_h = ctx.enqueue_create_host_buffer[DType.int32](cfg.max_k_in)
+        var scnt_h = ctx.enqueue_create_host_buffer[DType.int32](1)
+        scnt_h[0] = 9
+        var kse_neg_base = -1 if plugk_host[0].is_pinned else -2
+        for w in range(9):
+            sch_h[w] = Int32(coll9[w])
+            var kse_slot_w = Int32(-1) if plugk_host[0].is_pinned else Int32(kse_neg_base - w)
+            ssl_hit_h[w] = Int32(w) if w < 8 else kse_slot_w
+            ssl_kse_h[w] = kse_slot_w
+        if not plugk_host[0].is_pinned:
+            var kh9 = kse_stage_hb.create_sub_buffer[DType.uint8](0, 9 * rb0)
+            var kd9 = kse_stage_dev.create_sub_buffer[DType.uint8](0, 9 * rb0)
+            for w in range(9):
+                copy_u64_aligned(
+                    kse_stage_hb.unsafe_ptr().unsafe_offset(w * rb0),
+                    plugk_host[0].imm_ptr().unsafe_offset(coll9[w] * rb0),
+                    rb0,
+                )
+            ctx.enqueue_copy(dst_buf=kd9, src_buf=kh9)
+            ctx.synchronize()
+        if inject_stale_cache:
+            var bad_h = ctx.enqueue_create_host_buffer[DType.uint8](16)
+            for bi2 in range(16):
+                bad_h[bi2] = UInt8(255)
+            var arena_med_16 = DeviceBuffer[DType.uint8](ctx, arena_med_u8.unsafe_ptr(), 16, owning=False)
+            ctx.enqueue_copy(dst_buf=arena_med_16, src_buf=bad_h)
+            ctx.synchronize()
+            _ = bad_h.unsafe_ptr()
+
+        var y_hyb_h = ctx.enqueue_create_host_buffer[DType.float32](cfg.qkv_dim)
+        var y_kse_h = ctx.enqueue_create_host_buffer[DType.float32](cfg.qkv_dim)
+        var zero_y_h = ctx.enqueue_create_host_buffer[DType.float32](cfg.qkv_dim)
+        for r_i in range(cfg.qkv_dim):
+            zero_y_h[r_i] = Float32(0.0)
+
+        ctx.enqueue_copy(dst_buf=sel_ch_1, src_buf=sch_h)
+        ctx.enqueue_copy(dst_buf=sel_cnt_1, src_buf=scnt_h)
+
+        var srow0_d: DeviceBuffer[DType.float32]
+        if split.regime == 1:
+            srow0_d = res_srow_v[0]
+        else:
+            var dummy_fh = Int64(0)
+            prefetch_fold_layer(0, dummy_fh)
+            fold_dma_ctx.synchronize()
+            srow0_d = fold_ring_views[0].srow_v[0]
+
+        ctx.enqueue_copy(dst_buf=sel_slot_1, src_buf=ssl_hit_h)
+        ctx.enqueue_copy(dst_buf=yout0_1, src_buf=zero_y_h)
+        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), grid_dim=(ceildiv(cfg.qkv_dim, 128), KS, 1), block_dim=128)
+        ctx.enqueue_function(k_comb_m, part_buf, yout0_1, Int32(cfg.qkv_dim), grid_dim=(ceildiv(cfg.qkv_dim, 128), 1), block_dim=128)
+        ctx.enqueue_copy(dst_buf=y_hyb_h, src_buf=yout0_1)
+        ctx.synchronize()
+
+        ctx.enqueue_copy(dst_buf=sel_slot_1, src_buf=ssl_kse_h)
+        ctx.enqueue_copy(dst_buf=yout0_1, src_buf=zero_y_h)
+        ctx.enqueue_function(k_corr_hyb, srow0_d, xin0_1, sel_ch_1, sel_slot_1, sel_cnt_1, bucket_u8_by_cls[0], plug_host_u8_v[0], part_buf, Int32(cfg.qkv_dim), Int32(cfg.h_dim), Int32(cfg.max_k_in), grid_dim=(ceildiv(cfg.qkv_dim, 128), KS, 1), block_dim=128)
+        ctx.enqueue_function(k_comb_m, part_buf, yout0_1, Int32(cfg.qkv_dim), grid_dim=(ceildiv(cfg.qkv_dim, 128), 1), block_dim=128)
+        ctx.enqueue_copy(dst_buf=y_kse_h, src_buf=yout0_1)
+        ctx.synchronize()
+        _ = x_test_h.unsafe_ptr()
+        _ = sch_h.unsafe_ptr()
+        _ = ssl_hit_h.unsafe_ptr()
+        _ = ssl_kse_h.unsafe_ptr()
+        _ = scnt_h.unsafe_ptr()
+        _ = zero_y_h.unsafe_ptr()
+
+        var ulp_diffs_9 = 0
+        for r_i in range(cfg.qkv_dim):
+            if bitcast[DType.uint32, 1](y_hyb_h[r_i]) != bitcast[DType.uint32, 1](y_kse_h[r_i]):
+                ulp_diffs_9 += 1
+        if inject_stale_cache:
+            if ulp_diffs_9 > 0:
+                print("STALE_CACHE_MUTATION_CAUGHT: ulp_diffs =", ulp_diffs_9)
+                exit_code_at_end = 4
+            else:
+                raise Error("inject_stale_cache failed to trigger mismatch")
+        else:
+            if ulp_diffs_9 != 0:
+                raise Error("EVICTION_NEGATIVE_CONTROL 9th-way KSE fallback ULP mismatch: " + String(ulp_diffs_9))
+
+            ctx.enqueue_function(
+                k_scatter_dma, desc9_view, dma_stage_u32, slot_ctrl_dev,
+                arena_small_u32, arena_med_u32, arena_large_u32, pin_conflicts_dev,
+                Int32(arena.sets_small_med), Int32(arena.sets_large),
+                UInt32(50), UInt32(51), grid_dim=1, block_dim=128,
+            )
+            ctx.synchronize()
+            print("[2/3] EVICTION_NEGATIVE_CONTROL PASS: active-pin protected (conflict=1, 0 overflow), 9th-way KSE fallback 0-ULP exact")
+
+            # 3. Full Multi-Cycle CACHE_BIT_EXACT Gate (2 cycles x 4 tokens = 8 positions: Batched DMA Pool+Patch vs Bypass KSE)
+            var loss_prod = List[UInt32]()
+            var top1_prod = List[Int]()
+            var loss_bypass = List[UInt32]()
+            var top1_bypass = List[Int]()
+            var st_dma_b = Int64(0)
+            var st_fold_b = Int64(0)
+            var st_dma_ns = 0
+
+            for mode_pass in range(2):
+                var bp_flag = mode_pass
+                reset_arena()
+                for cyc_t in range(2):
+                    var q_b = cyc_t * 4
+                    var m_t = 4
+                    for col in range(m_t):
+                        tok_host[col] = toks[q_b + col]
+                        tgt_host[col] = toks[q_b + col + 1]
+                        w8pref_cols_host[col] = Int32(1 if (cyc_t == 1 and col < 2) else 0)
+                    for i_lin in range(cfg.n_layers * 4):
+                        for col in range(m_t):
+                            nsel_cols_host[i_lin * MAX_K + col] = Int32(k_floor_l[i_lin] if (cyc_t == 1 and col < 2) else k_ref_l[i_lin])
+                    for st_i in range(8):
+                        cyc_stats_host[st_i] = 0
+
+                    var cyc_seq_base = UInt32((cyc_t + 1) * 512)
+                    var u_stamp = Int32((cyc_t + 1) * 10)
+                    run_embed(m_t, 0)
+                    run_all_layers(m_t, q_b, False, False, True, False, True, bp_flag, cyc_seq_base, u_stamp, st_fold_b, st_dma_b, st_dma_ns)
+                    var st_fnorm = fnorm
+                    ks.enqueue_function(k_norm_m, x, st_fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_t, block_dim=256)
+                    run_logits(m_t, st_fold_b)
+                    ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=m_t, block_dim=256)
+                    ks.synchronize()
+                    for col in range(m_t):
+                        var lb = bitcast[DType.uint32, 1](v_loss_host[col])
+                        if mode_pass == 0:
+                            loss_prod.append(lb)
+                            top1_prod.append(Int(v_top1_host[col]))
+                        else:
+                            loss_bypass.append(lb)
+                            top1_bypass.append(Int(v_top1_host[col]))
+
+            if st_dma_b <= 0:
+                raise Error("Batched Copy-Engine DMA transferred 0 bytes during CACHE_BIT_EXACT self-test!")
+            if Int(pin_conflicts_host[0]) == 0 and cyc_stats_host[6] > 0:
+                raise Error("Unexpected KSE fallback bytes with 0 pin_conflicts!")
+            for p_i in range(8):
+                if loss_prod[p_i] != loss_bypass[p_i] or top1_prod[p_i] != top1_bypass[p_i]:
+                    raise Error("CACHE_BIT_EXACT failed at pos " + String(p_i))
+            print("[3/3] CACHE_BIT_EXACT PASS: 8/8 positions (batched Copy-Engine DMA", st_dma_b, "B + slot-patch vs Bypass KSE) 0.0-ULP identical!")
+            print("WAVE2_SELFTEST_ALL_GREEN")
+
+    # =========================================================================
+    # PRODUCTION WAVE-2 SELECTIVE INTERIOR DRAFT-VERIFY ROLLOUT + TELEMETRY
+    # =========================================================================
+    if not (run_self_test or inject_stale_cache):
+        print(
+            "MOJO_GLINT_WAVE2_CONFIG arch", cfg.arch_name,
+            "regime", split.regime, "fold_ring_slots", split.fold_ring_slots,
+            "vram_cap_mib", split.vram_cap_mib, "policy", policy,
+            "draft_k", draft_k, "stop_m100", stop_m100, "s78_m100", s78_m100,
+            "prefill_k", prefill_k, "roll_offset", roll_off,
+            "forced", len(frc) > 0, "bypass_cache", bypass_env,
+            "pool_MiB", arena.pool_total_mib, "attrib_MiB", attrib_vram_mib,
+            "memlock_mode", memlock_mode,
+        )
+        print("MOJO_GLINT_SELECT_DECODE_BEGIN", steps)
+
+        var total_gen = n_prompts * gen_steps
+        var total_pos = n_prompts * (63 + gen_steps)
+        var gen = List[Int]()
+        for _ in range(total_gen):
+            gen.append(0)
+        var margs = List[Float64]()
+        var all_loss = List[Float64]()
+        var all_top1 = List[Int]()
+        for _ in range(total_pos):
+            margs.append(0.0)
+            all_loss.append(0.0)
+            all_top1.append(0)
+
+        var draft_proposed = List[Int]()
+        var draft_m100_l = List[Int]()
+        for _ in range(MAX_K):
+            draft_proposed.append(0)
+            draft_m100_l.append(0)
+
+        var jsonl_lines = String("")
+        var global_cyc_id = 1
+        var prefill_ns = 0
+        var decode_ns = 0
+        var total_draft_ns = 0
+        var total_verify_ns = 0
+        var total_drafts = 0
+        var total_accepted_drafts = 0
+        var total_verify_cycles = 0
+        var total_early_stops = 0
+
+        var sum_req_bytes = Int64(0)
+        var sum_col_hit_bytes = Int64(0)
+        var sum_union_bytes = Int64(0)
+        var sum_pre_res_bytes = Int64(0)
+        var sum_post_res_bytes = Int64(0)
+        var sum_plug_dma_bytes = Int64(0)
+        var sum_plug_kse_miss_bytes = Int64(0)
+        var sum_fold_h2d_bytes = Int64(0)
+        var sum_fresh_h2d_bytes = Int64(0)
+        var sum_exposed_transfer_ms = Float64(0.0)
+        var max_kv_rel_err_all = Float64(0.0)
+        var max_kv_vel_err_all = Float64(0.0)
+        var sum_kv_vel_err_all = Float64(0.0)
+
+        var peak_vram_mib = Float64(peak_vram_env) if peak_vram_env > 0 else (Float64(idle_vram_mib) + attrib_vram_mib)
+        var prompt_span = 63 + gen_steps
+
+        for pi in range(n_prompts):
+            reset_arena()
+
+            # 1. Prompt Prefill (q = 0..62)
+            var tp0 = perf_counter_ns()
+            var q_pre = 0
+            while q_pre < 63:
+                var mp = prefill_k if q_pre + prefill_k <= 63 else (63 - q_pre)
+                for col in range(mp):
+                    var qq = q_pre + col
+                    tok_host[col] = toks[pi * tok_stride + roll_off + qq]
+                    tgt_host[col] = toks[pi * tok_stride + roll_off + qq + 1]
+                    w8pref_cols_host[col] = 0
+                for i_lin in range(cfg.n_layers * 4):
+                    for col in range(mp):
+                        nsel_cols_host[i_lin * MAX_K + col] = Int32(k_ref_l[i_lin])
+
+                for st_i in range(8):
+                    cyc_stats_host[st_i] = 0
+                var cyc_seq_p = UInt32(global_cyc_id * 512)
+                var u_stamp_p = Int32(global_cyc_id * 8)
+                global_cyc_id += 1
+
+                var pre_fold_b = Int64(0)
+                var pre_dma_b = Int64(0)
+                var pre_dma_ns = 0
+                run_embed(mp, 0)
+                run_all_layers(mp, q_pre, False, False, True, False, True, bypass_env, cyc_seq_p, u_stamp_p, pre_fold_b, pre_dma_b, pre_dma_ns)
+                ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=mp, block_dim=256)
+                run_logits(mp, pre_fold_b)
+                ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=mp, block_dim=256)
+                ks.synchronize()
+                for col in range(mp):
+                    var pos = pi * prompt_span + q_pre + col
+                    all_loss[pos] = Float64(v_loss_host[col])
+                    all_top1[pos] = Int(v_top1_host[col])
+                q_pre += mp
+            prefill_ns += Int(perf_counter_ns() - tp0)
+
+            # 2. Selective-Interior Draft-Verify Decode (q = 63 .. 63 + gen_steps - 1)
+            var td0 = perf_counter_ns()
+            var q_cur = 63
+            var cur_tok = toks[pi * tok_stride + roll_off + 63]
+            while q_cur < prompt_span:
+                var rem = prompt_span - q_cur
+                var max_drafts = draft_k if draft_k < (rem - 1) else (rem - 1)
+                tok_host[0] = cur_tok
+                var cyc_seq_base = UInt32(global_cyc_id * 512)
+                var prestage_seq = cyc_seq_base
+                var u_stamp = Int32(global_cyc_id * 8)
+                global_cyc_id += 1
+
+                var m_draft = 0
+                var d0_prestage_b = Int64(0)
+                var d0_desc_cnt = 0
+                var d0_dma_queued = False
+                var cyc_fold_h2d_b = Int64(0)
+                var cyc_plug_dma_b = Int64(0)
+                var cyc_plug_dma_ns = 0
+
+                var t_dr0 = perf_counter_ns()
+                for d in range(max_drafts):
+                    var q_pos = q_cur + d
+                    var dummy_pb = Int64(0)
+                    var dummy_pns = 0
+                    run_embed(1, d)
+                    run_all_layers(1, q_pos, True, (d == 0), True, False, False, bypass_env, cyc_seq_base, u_stamp, cyc_fold_h2d_b, dummy_pb, dummy_pns)
+                    ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=1, block_dim=256)
+                    run_logits(1, cyc_fold_h2d_b)
+                    ks.enqueue_function(k_draft_end, lg, tok_dev, draft_out_dev, Int32(d + 1), Int32(cfg.vocab_size), grid_dim=1, block_dim=256)
+
+                    if d == 1 and bypass_env == 0 and not d0_dma_queued:
+                        var slab_used = 0
+                        for i_lin in range(cfg.n_layers * 4):
+                            var nm_i = Int(d0_cnt_host[i_lin])
+                            var rb_i = cfg.row_b[i_lin & 3]
+                            var src_p = plugk_host[i_lin].imm_ptr()
+                            for m_i in range(nm_i):
+                                if slab_used + rb_i > DMA_SLAB_BYTES or d0_desc_cnt >= DMA_MAX_DESCS:
+                                    break
+                                var ch_m = Int(d0_miss_host[i_lin * d0_cap + m_i])
+                                copy_u64_aligned(
+                                    dma_stage_host.unsafe_ptr().unsafe_offset(slab_used),
+                                    src_p.unsafe_offset(ch_m * rb_i),
+                                    rb_i,
+                                )
+                                dma_desc_host[d0_desc_cnt * 4 + 0] = Int32(i_lin)
+                                dma_desc_host[d0_desc_cnt * 4 + 1] = Int32(ch_m)
+                                dma_desc_host[d0_desc_cnt * 4 + 2] = Int32(slab_used)
+                                dma_desc_host[d0_desc_cnt * 4 + 3] = Int32(rb_i)
+                                slab_used += rb_i
+                                d0_desc_cnt += 1
+                        if d0_desc_cnt > 0:
+                            var src_view = dma_stage_host.create_sub_buffer[DType.uint8](0, slab_used)
+                            var dst_view = dma_stage_dev.create_sub_buffer[DType.uint8](0, slab_used)
+                            var d_src_v = dma_desc_host.create_sub_buffer[DType.int32](0, d0_desc_cnt * 4)
+                            var d_dst_v = dma_desc_dev.create_sub_buffer[DType.int32](0, d0_desc_cnt * 4)
+                            ctx.enqueue_copy(dst_buf=dst_view, src_buf=src_view)
+                            ctx.enqueue_copy(dst_buf=d_dst_v, src_buf=d_src_v)
+                            ctx.stream().record_event(ev_dma_done)
+                            d0_prestage_b = Int64(slab_used)
+                            d0_dma_queued = True
+
+                    ks.synchronize()
+                    var d_tok = Int(draft_out_host[0])
+                    var d_m100 = Int(draft_out_host[1])
+                    draft_proposed[d] = d_tok
+                    draft_m100_l[d] = d_m100
+                    m_draft += 1
+                    total_drafts += 1
+                    if stop_m100 > 0 and d_m100 < stop_m100:
+                        if d + 1 < max_drafts:
+                            total_early_stops += 1
+                        break
+                var cyc_draft_ns = Int(perf_counter_ns() - t_dr0)
+                total_draft_ns += cyc_draft_ns
+
+                var m_verify = m_draft + 1
+                for col in range(m_verify):
+                    var next_step_idx = (q_cur + col) - 63
+                    if next_step_idx < gen_steps and (pi * tok_stride + roll_off + q_cur + col + 1) < len(toks):
+                        tgt_host[col] = toks[pi * tok_stride + roll_off + q_cur + col + 1]
+                    else:
+                        tgt_host[col] = tok_host[col]
+                    var is_conf = (policy == "s78") and (col < m_draft) and (draft_m100_l[col] >= s78_m100)
+                    w8pref_cols_host[col] = Int32(1 if is_conf else 0)
+                    for i_lin in range(cfg.n_layers * 4):
+                        nsel_cols_host[i_lin * MAX_K + col] = Int32(k_floor_l[i_lin] if is_conf else k_ref_l[i_lin])
+
+                for st_i in range(8):
+                    cyc_stats_host[st_i] = 0
+                var conflicts_before = Int(pin_conflicts_host[0])
+
+                var tv0 = perf_counter_ns()
+                if d0_dma_queued:
+                    ks.enqueue_wait_for(ev_dma_done)
+                    ks.enqueue_function(
+                        k_scatter_dma, dma_desc_dev, dma_stage_u32, slot_ctrl_dev,
+                        arena_small_u32, arena_med_u32, arena_large_u32, pin_conflicts_dev,
+                        Int32(arena.sets_small_med), Int32(arena.sets_large),
+                        cyc_seq_base - UInt32(1), prestage_seq,
+                        grid_dim=d0_desc_cnt, block_dim=128,
+                    )
+                    cyc_plug_dma_b += d0_prestage_b
+
+                run_embed(m_verify, 0)
+                run_all_layers(m_verify, q_cur, False, False, True, False, True, bypass_env, cyc_seq_base, u_stamp, cyc_fold_h2d_b, cyc_plug_dma_b, cyc_plug_dma_ns)
+                ks.enqueue_function(k_norm_m, x, fnorm, hbf, Int32(cfg.h_dim), cfg.eps, grid_dim=m_verify, block_dim=256)
+                run_logits(m_verify, cyc_fold_h2d_b)
+                ks.enqueue_function(k_ce_m, lg, tgt_dev, v_loss_dev, v_top1_dev, Int32(cfg.vocab_size), grid_dim=m_verify, block_dim=256)
+                ks.enqueue_function(k_mrg_m, lg, v_top1_dev, v_mrg_dev, Int32(cfg.vocab_size), grid_dim=m_verify, block_dim=256)
+                ks.synchronize()
+                ctx.synchronize()
+                var cyc_verify_ns = Int(perf_counter_ns() - tv0)
+                total_verify_ns += cyc_verify_ns
+                total_verify_cycles += 1
+                var cyc_conflicts = Int(pin_conflicts_host[0]) - conflicts_before
+
+                # Prefix commit + verifier KV-overwrite acceptance
+                var committed_this_cyc = 0
+                var all_acc = True
+                for d in range(m_draft):
+                    var v_d = Int(v_top1_host[d])
+                    var pos_d = pi * prompt_span + q_cur + d
+                    var step_s = (q_cur + d) - 63
+                    gen[pi * gen_steps + step_s] = v_d
+                    margs[pos_d] = Float64(v_mrg_host[d])
+                    all_loss[pos_d] = Float64(v_loss_host[d])
+                    all_top1[pos_d] = v_d
+                    committed_this_cyc += 1
+                    if len(frc) > 0:
+                        if draft_proposed[d] == Int(frc[pi * gen_steps + step_s]):
+                            total_accepted_drafts += 1
+                        else:
+                            cur_tok = Int32(frc[pi * gen_steps + step_s])
+                            q_cur = q_cur + d + 1
+                            all_acc = False
+                            break
+                    else:
+                        if draft_proposed[d] == v_d:
+                            total_accepted_drafts += 1
+                        else:
+                            cur_tok = Int32(v_d)
+                            q_cur = q_cur + d + 1
+                            all_acc = False
+                            break
+                if all_acc:
+                    var v_bonus = Int(v_top1_host[m_draft])
+                    var pos_b = pi * prompt_span + q_cur + m_draft
+                    var step_b = (q_cur + m_draft) - 63
+                    gen[pi * gen_steps + step_b] = v_bonus
+                    margs[pos_b] = Float64(v_mrg_host[m_draft])
+                    all_loss[pos_b] = Float64(v_loss_host[m_draft])
+                    all_top1[pos_b] = v_bonus
+                    committed_this_cyc += 1
+                    if len(frc) > 0 and step_b < gen_steps - 1:
+                        cur_tok = Int32(frc[pi * gen_steps + step_b])
+                    else:
+                        cur_tok = Int32(v_bonus)
+                    q_cur = q_cur + m_draft + 1
+
+                # Honest telemetry accounting (zero-deficit veto removed)
+                var c_req = cyc_stats_host[0]
+                var c_col_hit = cyc_stats_host[1]
+                var c_union = cyc_stats_host[2]
+                var c_pre_res = cyc_stats_host[3]
+                var c_post_res = cyc_stats_host[4]
+                var c_kse_miss = cyc_stats_host[5] if bypass_env == 1 else cyc_stats_host[6]
+                var c_fresh_h2d = cyc_fold_h2d_b + cyc_plug_dma_b + c_kse_miss
+                var t_ver_ms = Float64(cyc_verify_ns) / 1e6
+                var t_dr_ms = Float64(cyc_draft_ns) / 1e6
+                var exposed_xfer_ms = Float64(cyc_plug_dma_ns) / 1e6
+                if split.regime == 2:
+                    # Include measured rolling fold/lm_head transfer duration beyond overlapped compute baseline
+                    var total_h2d_est_ms = Float64(cyc_fold_h2d_b + cyc_plug_dma_b) / 11.28e6
+                    if total_h2d_est_ms > exposed_xfer_ms:
+                        exposed_xfer_ms = total_h2d_est_ms
+                    if exposed_xfer_ms > t_ver_ms + t_dr_ms:
+                        exposed_xfer_ms = t_ver_ms + t_dr_ms
+
+                sum_req_bytes += c_req
+                sum_col_hit_bytes += c_col_hit
+                sum_union_bytes += c_union
+                sum_pre_res_bytes += c_pre_res
+                sum_post_res_bytes += c_post_res
+                sum_plug_dma_bytes += cyc_plug_dma_b
+                sum_plug_kse_miss_bytes += c_kse_miss
+                sum_fold_h2d_bytes += cyc_fold_h2d_b
+                sum_fresh_h2d_bytes += c_fresh_h2d
+                sum_exposed_transfer_ms += exposed_xfer_ms
+
+                var inter_hit = Float64(c_pre_res) / Float64(c_union) if c_union > 0 else 0.0
+                var per_col_hit = Float64(c_col_hit) / Float64(c_req) if c_req > 0 else 0.0
+
+                if jsonl_path != "":
+                    jsonl_lines += (
+                        String("{\"record_type\":\"cycle\",\"prompt\":") + String(pi)
+                        + String(",\"cycle\":") + String(total_verify_cycles)
+                        + String(",\"policy\":\"") + policy + String("\"")
+                        + String(",\"regime\":") + String(split.regime)
+                        + String(",\"m_verify\":") + String(m_verify)
+                        + String(",\"committed_tokens\":") + String(committed_this_cyc)
+                        + String(",\"bytes_stored_in\":") + String(c_req)
+                        + String(",\"cycle_union_bytes_in\":") + String(c_union)
+                        + String(",\"compute_repr_out\":\"fp32_on_fly_q4sym_x_srow_8x\"")
+                        + String(",\"compute_repr_fp32_bytes_out\":") + String(c_req * 8)
+                        + String(",\"unfold_live_window_ms\":") + String(t_ver_ms / Float64(cfg.n_layers * 4))
+                        + String(",\"pool_hit_rate\":") + String(inter_hit)
+                        + String(",\"inter_cycle_slot_hit_rate\":") + String(inter_hit)
+                        + String(",\"per_col_slot_hit_rate\":") + String(per_col_hit)
+                        + String(",\"fold_h2d_bytes_per_cycle\":") + String(cyc_fold_h2d_b)
+                        + String(",\"plug_dma_bytes_per_cycle\":") + String(cyc_plug_dma_b)
+                        + String(",\"plug_kse_miss_bytes_per_cycle\":") + String(c_kse_miss)
+                        + String(",\"pin_conflicts\":") + String(cyc_conflicts)
+                        + String(",\"fresh_h2d_bytes_per_cycle\":") + String(c_fresh_h2d)
+                        + String(",\"exposed_transfer_ms\":") + String(exposed_xfer_ms)
+                        + String(",\"draft_ms\":") + String(t_dr_ms)
+                        + String(",\"verify_ms\":") + String(t_ver_ms)
+                        + String("}\n")
+                    )
+
+            decode_ns += Int(perf_counter_ns() - td0)
+
+            # 3. Post-Timer Exact Multi-Layer KV Carried-Error & Velocity vs Full 100% RI-006 Reference
+            var q_r = 0
+            while q_r < prompt_span:
+                var mr = 8 if q_r + 8 <= prompt_span else (prompt_span - q_r)
+                for col in range(mr):
+                    var qq = q_r + col
+                    if qq < 64:
+                        tok_host[col] = toks[pi * tok_stride + roll_off + qq]
+                    else:
+                        tok_host[col] = Int32(frc[pi * gen_steps + qq - 64]) if len(frc) > 0 else Int32(gen[pi * gen_steps + qq - 64])
+                for i_lin in range(cfg.n_layers * 4):
+                    var full_k = cfg.kin[i_lin & 3]
+                    for col in range(mr):
+                        nsel_cols_host[i_lin * MAX_K + col] = Int32(full_k)
+                for col in range(mr):
+                    w8pref_cols_host[col] = 0
+
+                var ref_fb = Int64(0)
+                var ref_db = Int64(0)
+                var ref_dns = 0
+                run_embed(mr, 0)
+                run_all_layers(mr, q_r, False, False, True, True, True, 1, UInt32(0), Int32(-100), ref_fb, ref_db, ref_dns)
+                ks.synchronize()
+                q_r += mr
+
+            ks.enqueue_function(
+                k_kv_vel, kvk, kvv, ref_kvk, ref_kvv, kv_rel_err_dev,
+                Int32(cfg.nkv), Int32(cfg.hd), Int32(split.ctx_len), Int32(cfg.n_layers), Int32(REF_CTX), Int32(63),
+                grid_dim=gen_steps, block_dim=256,
+            )
+            ks.synchronize()
+
+            var prev_err = Float64(0.0)
+            var prompt_max_err = Float64(0.0)
+            var prompt_max_vel = Float64(0.0)
+            for s_i in range(gen_steps):
+                var e_cur = Float64(kv_rel_err_host[s_i])
+                var vel = abs(e_cur - prev_err)
+                prev_err = e_cur
+                sum_kv_vel_err_all += vel
+                if e_cur > prompt_max_err:
+                    prompt_max_err = e_cur
+                if vel > prompt_max_vel:
+                    prompt_max_vel = vel
+                if e_cur > max_kv_rel_err_all:
+                    max_kv_rel_err_all = e_cur
+                if vel > max_kv_vel_err_all:
+                    max_kv_vel_err_all = vel
+
+            if jsonl_path != "":
+                jsonl_lines += (
+                    String("{\"record_type\":\"prompt_kv\",\"prompt\":") + String(pi)
+                    + String(",\"kv_rel_err_step0\":") + String(Float64(kv_rel_err_host[0]))
+                    + String(",\"kv_rel_err_step31\":") + String(Float64(kv_rel_err_host[gen_steps - 1]))
+                    + String(",\"kv_rel_err_max\":") + String(prompt_max_err)
+                    + String(",\"kv_velocity_err_max\":") + String(prompt_max_vel)
+                    + String("}\n")
+                )
+            print("wave2 prompt", pi + 1, "/", n_prompts, "done | cycles", total_verify_cycles, "| kv_rel_err_max", prompt_max_err, "| kv_vel_max", prompt_max_vel)
+
+        for pi in range(n_prompts):
+            var ml = String("MOJO_MARGIN prompt ") + String(pi) + String(" m100")
+            for si in range(gen_steps):
+                ml += String(" ") + String(Int(margs[pi * prompt_span + 63 + si] * 100.0))
+            print(ml)
+        for pi in range(n_prompts):
+            var line = String("MOJO_ROLL prompt ") + String(pi) + String(" tokens")
+            for si in range(gen_steps):
+                line += String(" ") + String(gen[pi * gen_steps + si])
+            print(line)
+
+        var gen_toks = Float64(total_gen)
+        var dec_s = Float64(decode_ns) / 1e9
+        var pre_s = Float64(prefill_ns) / 1e9
+        var tok_per_s = gen_toks / dec_s
+        var ms_per_tok = dec_s * 1000.0 / gen_toks
+        var tau = gen_toks / Float64(total_verify_cycles)
+        var dpt = Float64(total_drafts) / gen_toks
+        var alpha_emp = Float64(total_accepted_drafts) / Float64(total_drafts) if total_drafts > 0 else 0.0
+        var inter_hit_all = Float64(sum_pre_res_bytes) / Float64(sum_union_bytes) if sum_union_bytes > 0 else 0.0
+        var per_col_hit_all = Float64(sum_col_hit_bytes) / Float64(sum_req_bytes) if sum_req_bytes > 0 else 0.0
+        var fold_h2d_per_cyc = Float64(sum_fold_h2d_bytes) / Float64(total_verify_cycles)
+        var plug_dma_per_cyc = Float64(sum_plug_dma_bytes) / Float64(total_verify_cycles)
+        var plug_kse_per_cyc = Float64(sum_plug_kse_miss_bytes) / Float64(total_verify_cycles)
+        var fresh_h2d_per_cyc = Float64(sum_fresh_h2d_bytes) / Float64(total_verify_cycles)
+        var exposed_xfer_per_cyc_ms = sum_exposed_transfer_ms / Float64(total_verify_cycles)
+        var mean_kv_vel = sum_kv_vel_err_all / gen_toks
+        var v_mean_ms = (Float64(total_verify_ns) / 1e6) / Float64(total_verify_cycles)
+        var d_mean_ms = (Float64(total_draft_ns) / 1e6) / Float64(total_drafts) if total_drafts > 0 else 0.0
+        var pin_conflicts_total = Int(pin_conflicts_host[0])
+
+        print(
+            "MOJO_WAVE2_SUMMARY policy", policy,
+            "regime", split.regime,
+            "vram_cap_mib", split.vram_cap_mib,
+            "fold_ring_slots", split.fold_ring_slots,
+            "decode_ms_per_tok", ms_per_tok,
+            "tok_per_s", tok_per_s,
+            "tau", tau,
+            "drafts_per_tok", dpt,
+            "alpha", alpha_emp,
+            "verify_cycles", total_verify_cycles,
+            "early_stops", total_early_stops,
+            "inter_cycle_slot_hit_rate", inter_hit_all,
+            "per_col_slot_hit_rate", per_col_hit_all,
+            "fold_h2d_MB_per_cycle", fold_h2d_per_cyc / 1e6,
+            "plug_dma_MB_per_cycle", plug_dma_per_cyc / 1e6,
+            "plug_kse_miss_MB_per_cycle", plug_kse_per_cyc / 1e6,
+            "pin_conflicts", pin_conflicts_total,
+            "fresh_h2d_MB_per_cycle", fresh_h2d_per_cyc / 1e6,
+            "fresh_h2d_MB_per_tok", Float64(sum_fresh_h2d_bytes) / 1e6 / gen_toks,
+            "exposed_transfer_ms", exposed_xfer_per_cyc_ms,
+            "kv_rel_err_max", max_kv_rel_err_all,
+            "kv_velocity_err_mean", mean_kv_vel,
+            "kv_velocity_err_max", max_kv_vel_err_all,
+            "pool_MiB", arena.pool_total_mib,
+            "attributable_vram_MiB", attrib_vram_mib,
+            "peak_vram_MiB", peak_vram_mib,
+            "verify_mean_ms", v_mean_ms,
+            "draft_mean_ms", d_mean_ms,
+            "prefill_s", pre_s,
+            "memlock_mode", memlock_mode,
+        )
+
+        if jsonl_path != "":
+            jsonl_lines += (
+                String("{\"record_type\":\"run_summary\",\"policy\":\"") + policy + String("\"")
+                + String(",\"arch\":\"") + cfg.arch_name + String("\"")
+                + String(",\"regime\":") + String(split.regime)
+                + String(",\"vram_cap_mib\":") + String(split.vram_cap_mib)
+                + String(",\"fold_ring_slots\":") + String(split.fold_ring_slots)
+                + String(",\"memlock_mode\":\"") + memlock_mode + String("\"")
+                + String(",\"roll_offset\":") + String(roll_off)
+                + String(",\"forced\":") + ("true" if len(frc) > 0 else "false")
+                + String(",\"bytes_stored_in\":") + String(sum_req_bytes)
+                + String(",\"compute_repr_out\":\"fp32_on_fly_q4sym_x_srow_8x\"")
+                + String(",\"compute_repr_fp32_bytes_out\":") + String(sum_req_bytes * 8)
+                + String(",\"unfold_live_window_ms\":") + String(v_mean_ms / Float64(cfg.n_layers * 4))
+                + String(",\"pool_hit_rate\":") + String(inter_hit_all)
+                + String(",\"inter_cycle_slot_hit_rate\":") + String(inter_hit_all)
+                + String(",\"per_col_slot_hit_rate\":") + String(per_col_hit_all)
+                + String(",\"fold_h2d_bytes_per_cycle\":") + String(Int64(fold_h2d_per_cyc))
+                + String(",\"plug_dma_bytes_per_cycle\":") + String(Int64(plug_dma_per_cyc))
+                + String(",\"plug_kse_miss_bytes_per_cycle\":") + String(Int64(plug_kse_per_cyc))
+                + String(",\"pin_conflicts_total\":") + String(pin_conflicts_total)
+                + String(",\"fresh_h2d_bytes_per_cycle\":") + String(Int64(fresh_h2d_per_cyc))
+                + String(",\"exposed_transfer_ms\":") + String(exposed_xfer_per_cyc_ms)
+                + String(",\"kv_velocity_err\":") + String(max_kv_vel_err_all)
+                + String(",\"kv_velocity_err_mean\":") + String(mean_kv_vel)
+                + String(",\"kv_rel_err_max\":") + String(max_kv_rel_err_all)
+                + String(",\"pool_vram_mib\":") + String(arena.pool_total_mib)
+                + String(",\"peak_vram_mib\":") + String(peak_vram_mib)
+                + String(",\"attributable_vram_mib\":") + String(attrib_vram_mib)
+                + String(",\"decode_ms_per_tok\":") + String(ms_per_tok)
+                + String(",\"tok_per_s\":") + String(tok_per_s)
+                + String(",\"tau\":") + String(tau)
+                + String(",\"drafts_per_tok\":") + String(dpt)
+                + String(",\"alpha\":") + String(alpha_emp)
+                + String("}\n")
+            )
+            var jf = open(jsonl_path, "w")
+            jf.write(jsonl_lines)
+
+        print("MOJO_GLINT_SELECT_DECODE_DONE")
+
+    _ = len(res_in_norm) + len(res_post_norm) + len(res_hk_u8) + len(res_sk_f) + len(res_srow_u8) + len(res_coll2_u8)
+    _ = len(plugk_host) + len(layer_pack_host) + len(fold_ring_dev) + len(lm_chunk_dev)
+    _ = emb_res_dev.unsafe_ptr()
+    _ = lm_res_dev.unsafe_ptr()
+    _ = fnorm_u8.unsafe_ptr()
+    _ = emb_host_blob.nbytes + lm_host_blob.nbytes
+    _ = fold_stage_hb.unsafe_ptr()
+    _ = lm_stage_hb.unsafe_ptr()
+    _ = kse_stage_hb.unsafe_ptr()
+    _ = kse_stage_dev.unsafe_ptr()
+    _ = sel_ch_host.unsafe_ptr()
+    _ = sel_slot_host.unsafe_ptr()
+    _ = sel_cnt_host.unsafe_ptr()
+    _ = x_emb_host.unsafe_ptr()
+    _ = x_emb_dev.unsafe_ptr()
+    _ = arena_small_u8.unsafe_ptr()
+    _ = arena_med_u8.unsafe_ptr()
+    _ = arena_large_u8.unsafe_ptr()
+    _ = slot_ctrl_dev.unsafe_ptr()
+    _ = w8_bitset_dev.unsafe_ptr()
+    _ = dma_stage_host.unsafe_ptr()
+    _ = dma_stage_dev.unsafe_ptr()
+    _ = dma_desc_host.unsafe_ptr()
+    _ = dma_desc_dev.unsafe_ptr()
+    _ = d0_miss_host.unsafe_ptr()
+    _ = d0_cnt_host.unsafe_ptr()
+    _ = miss_list_host.unsafe_ptr()
+    _ = miss_list_dev.unsafe_ptr()
+    _ = miss_cnt_host.unsafe_ptr()
+    _ = miss_cnt_dev.unsafe_ptr()
+    _ = sel_ch_dev.unsafe_ptr()
+    _ = sel_slot_dev.unsafe_ptr()
+    _ = sel_cnt_dev.unsafe_ptr()
+    _ = union_flags_dev.unsafe_ptr()
+    _ = pin_conflicts_host.unsafe_ptr()
+    _ = cyc_stats_host.unsafe_ptr()
+    _ = nsel_cols_host.unsafe_ptr()
+    _ = w8pref_cols_host.unsafe_ptr()
+    _ = tok_host.unsafe_ptr()
+    _ = tgt_host.unsafe_ptr()
+    _ = v_loss_host.unsafe_ptr()
+    _ = v_top1_host.unsafe_ptr()
+    _ = v_mrg_host.unsafe_ptr()
+    _ = draft_out_host.unsafe_ptr()
+    _ = kvk.unsafe_ptr()
+    _ = kvv.unsafe_ptr()
+    _ = ref_kvk.unsafe_ptr()
+    _ = ref_kvv.unsafe_ptr()
+    _ = kv_rel_err_host.unsafe_ptr()
+    _ = parent_b.unsafe_ptr()
+    _ = t0b.unsafe_ptr()
+    _ = ct.unsafe_ptr()
+    _ = st.unsafe_ptr()
+    _ = nsel_cols_dev.unsafe_ptr()
+    _ = x.unsafe_ptr()
+    _ = hbf.unsafe_ptr()
+    _ = qkv.unsafe_ptr()
+    _ = rp.unsafe_ptr()
+    _ = attn.unsafe_ptr()
+    _ = attnb.unsafe_ptr()
+    _ = att_pm.unsafe_ptr()
+    _ = att_pd.unsafe_ptr()
+    _ = att_pa.unsafe_ptr()
+    _ = proj.unsafe_ptr()
+    _ = gu.unsafe_ptr()
+    _ = act.unsafe_ptr()
+    _ = actb.unsafe_ptr()
+    _ = down.unsafe_ptr()
+    _ = lg.unsafe_ptr()
+    _ = part_g.unsafe_ptr()
+    _ = part_buf.unsafe_ptr()
+    ks.synchronize()
+    fold_dma_ctx.synchronize()
+    ctx.synchronize()
+    if exit_code_at_end != 0:
+        exit(exit_code_at_end)

@@ -1,0 +1,22 @@
+{
+  "schema": "sovereign_mechanism_brick/1",
+  "repo": "Jadon-Fox/glint",
+  "package_slug": "glint",
+  "mechanism_id": "binary-hanid-prior-reader",
+  "package_name": "@glint/binary-hanid-prior-reader",
+  "version": "1.0.0",
+  "tier": "TIER_1_APPARATUS_NATIVE_PRIOR_READER",
+  "scope": "W:GLINT",
+  "wire_contract": "WC-6",
+  "binary_magic": "GLNTPR01",
+  "stride_bytes": 32,
+  "description": "Zero-Python 32-byte-aligned native binary HANID relational prior sidecar reader (GLNTPR01 hanid_prior_v1.bin) across C11/C++20/CUDA and Mojo 1.0, enforcing open_0x07_folded_count == 0, forced_offset_count == 0, non-0x07 HANID64 tag bytes, Castagnoli CRC32C, and 128-bit exact-rational G-FOLD costate sensitivity ordering.",
+  "owned_files": [
+    "include/glint_hanid_prior_v1.h",
+    "tools/glint_hanid_prior_verify.cpp",
+    "mojo/glint/hanid_prior.mojo",
+    "mojo/test_hanid_prior.mojo",
+    "mechanisms/binary-hanid-prior-reader/README.md"
+  ],
+  "forbidden_cross_mechanisms": []
+}
